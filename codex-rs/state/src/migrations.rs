@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crate::sqlite::SqliteWriteQueryExt;
+use crate::sqlite::retry_on_busy;
 use sqlx::AssertSqlSafe;
 use sqlx::Connection;
 use sqlx::Row;
@@ -128,15 +129,31 @@ pub(crate) async fn run_migrations_with_line_ending_compatibility(
     pool: &SqlitePool,
     migrator: &Migrator,
 ) -> anyhow::Result<()> {
-    match migrator.run(pool).await {
-        Ok(()) => Ok(()),
-        Err(error @ MigrateError::VersionMismatch(_)) => {
-            if repair_line_ending_migration_checksums(pool, migrator).await? == 0 {
-                return Err(error.into());
-            }
-            migrator.run(pool).await.map_err(anyhow::Error::from)
+    // SQLx's SQLite migration lock is a no-op. Keep version checks and changes
+    // in one transaction and retry from a fresh snapshot when the DB is busy.
+    let migrate = || async {
+        let mut transaction = pool.begin().await?;
+        if let Err(error) = migrator
+            .run_direct(/*target*/ None, &mut *transaction, /*skip*/ false)
+            .await
+        {
+            transaction.rollback().await?;
+            return Err(error.into());
         }
-        Err(error) => Err(error.into()),
+        transaction.commit().await.map_err(anyhow::Error::from)
+    };
+    match retry_on_busy(migrate).await {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<MigrateError>(),
+                Some(MigrateError::VersionMismatch(_))
+            ) =>
+        {
+            retry_on_busy(|| repair_line_ending_migration_checksums(pool, migrator)).await?;
+            // Another process may have repaired the checksum while we waited.
+            retry_on_busy(migrate).await
+        }
+        result => result,
     }
 }
 

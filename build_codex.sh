@@ -63,13 +63,17 @@ from scripts.codex_package.version import read_workspace_version
 print(read_workspace_version())
 '
 )"
-package_version="${CODEX_PACKAGE_VERSION:-${workspace_version}-fork.${short_commit}.$(date -u +%Y%m%d%H%M%S)}"
+package_version="${CODEX_PACKAGE_VERSION:-${workspace_version}+fork.${short_commit}.$(date -u +%Y%m%d%H%M%S)}"
 release_root="$codex_home/packages/standalone"
 release_dir="$release_root/releases/${package_version}-${target}"
-output_dir="$codex_rs/target/release"
+cargo_target_dir="${CARGO_TARGET_DIR:-$codex_rs/target}"
+if [[ "$cargo_target_dir" != /* ]]; then
+    cargo_target_dir="$codex_rs/$cargo_target_dir"
+fi
+output_dir="$cargo_target_dir/release"
 
 if [[ "$target" != "$host_target" ]]; then
-    output_dir="$codex_rs/target/$target/release"
+    output_dir="$cargo_target_dir/$target/release"
 fi
 
 unset V8_FROM_SOURCE RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH
@@ -102,10 +106,18 @@ if [[ -n "$v8_exports" ]]; then
     eval "$v8_exports"
 fi
 
-build_args=(build --release --locked --bin codex --bin codex-code-mode-host --bin bwrap)
+build_args=(build)
 if [[ "$target" != "$host_target" ]]; then
-    build_args=(build --target "$target" --release --locked --bin codex --bin codex-code-mode-host --bin bwrap)
+    build_args+=(--target "$target")
 fi
+build_args+=(
+    --release
+    --locked
+    --bin codex
+    --bin codex-code-mode-host
+    --bin codex-exec-server
+    --bin bwrap
+)
 
 printf 'Building Codex for %s...\n' "$target"
 (
@@ -115,8 +127,9 @@ printf 'Building Codex for %s...\n' "$target"
 
 entrypoint_bin="$output_dir/codex"
 code_mode_host_bin="$output_dir/codex-code-mode-host"
+exec_server_bin="$output_dir/codex-exec-server"
 bwrap_bin="$output_dir/bwrap"
-for binary in "$entrypoint_bin" "$code_mode_host_bin" "$bwrap_bin"; do
+for binary in "$entrypoint_bin" "$code_mode_host_bin" "$exec_server_bin" "$bwrap_bin"; do
     if [[ ! -x "$binary" ]]; then
         printf 'Expected executable was not built: %s\n' "$binary" >&2
         exit 1
@@ -131,6 +144,7 @@ package_args=(
     --package-dir "$release_dir"
     --entrypoint-bin "$entrypoint_bin"
     --code-mode-host-bin "$code_mode_host_bin"
+    --exec-server-bin "$exec_server_bin"
     --bwrap-bin "$bwrap_bin"
 )
 

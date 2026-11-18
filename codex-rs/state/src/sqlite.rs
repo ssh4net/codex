@@ -2,6 +2,7 @@
 //! New databases use DELETE on NFS and WAL elsewhere.
 //! Writable pools preserve existing settings unless managed policy requires DELETE on NFS.
 //! Startup retries SQLITE_BUSY and reports other errors to callers.
+//! Schema version checks and migrations share one transaction and retry contention together.
 //! The configured logs directory is created and locked only when opening its database.
 
 #![expect(

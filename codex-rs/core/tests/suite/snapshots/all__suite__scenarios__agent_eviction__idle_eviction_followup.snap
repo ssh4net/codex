@@ -6,12 +6,12 @@ Scenario: A parent with no configured environment delegates an API migration, qu
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=aeaf67eea4996a8a):
-        - namespace/functions; hash=00e0b39d327d4e34
+00:additional_tools/developer (2; hash=6109b167d27d1386):
+        - namespace/functions; hash=4b1bc361017370fe
           - custom/exec
           - function/wait
           - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=2c8d6295978dbe63
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents
@@ -65,12 +65,12 @@ Scenario: A parent with no configured environment delegates an API migration, qu
 
 ## Window 2 (after request 6: input diverged at item 03)
 -- request 7 (turn) --
-00:additional_tools/developer (2; hash=aeaf67eea4996a8a):
-        - namespace/functions; hash=00e0b39d327d4e34
+00:additional_tools/developer (2; hash=6109b167d27d1386):
+        - namespace/functions; hash=4b1bc361017370fe
           - custom/exec
           - function/wait
           - function/request_user_input
-        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=2c8d6295978dbe63
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=a097b9364047b8bb
           - function/followup_task
           - function/interrupt_agent
           - function/list_agents

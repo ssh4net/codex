@@ -12,7 +12,7 @@ slow-timeout = { period = "1m", terminate-after = 2 }
 
 [[profile.default.overrides]]
 # This case launches 12 cold CLI/app-server pairs; allow WSL and slow-machine headroom.
-filter = 'package(codex-tui) & binary(all) & test(=suite::provider_defaults::history_lookup_uses_server_provider_with_local_and_embedded_servers)'
+filter = 'package(codex-tui) & binary(all) & test(=suite::provider_defaults::resume_lists_all_providers_and_fork_keeps_provider_filter)'
 slow-timeout = { period = "1m", terminate-after = 3 }
 
 [[profile.default.overrides]]

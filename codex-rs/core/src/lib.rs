@@ -1,5 +1,7 @@
 //! Root of the `codex-core` library.
 
+// Release code generation can exceed the default query depth when laying out the turn future.
+#![recursion_limit = "256"]
 // Prevent accidental direct writes to stdout/stderr in library code. All
 // user-visible output must go through the appropriate abstraction (e.g.,
 // the TUI or the tracing stack).

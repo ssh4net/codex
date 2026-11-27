@@ -214,8 +214,6 @@ pub(crate) async fn execute_user_shell_command(
         exec_command,
         cwd.clone(),
         exec_env_map,
-        /*network*/ None,
-        /*network_environment_id*/ None,
         timeout_ms.unwrap_or(USER_SHELL_TIMEOUT_MS).into(),
         ExecCapturePolicy::ShellTool,
         SandboxType::None,
@@ -361,7 +359,6 @@ async fn send_user_shell_error(session: &Session, turn_context: &TurnContext, me
                 misalignment: None,
                 message: message.to_string(),
                 codex_error_info: None,
-                rejected_audio_file_ids: Vec::new(),
             }),
         )
         .await;

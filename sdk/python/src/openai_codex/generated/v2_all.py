@@ -100,6 +100,14 @@ class AccountUpdateReason(Enum):
     unknown = "unknown"
 
 
+class AccountVoiceOption(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    name: str
+    voice: str
+
+
 class ActivePermissionProfile(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -261,14 +269,6 @@ class AppToolApproval(Enum):
     prompt = "prompt"
     writes = "writes"
     approve = "approve"
-
-
-class AppToolConfig(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    approval_mode: AppToolApproval | None = None
-    enabled: bool | None = None
 
 
 class AppToolSummary(BaseModel):
@@ -580,6 +580,9 @@ class CodexErrorInfoValue(str, Enum):
     context_window_exceeded = "contextWindowExceeded"
     session_budget_exceeded = "sessionBudgetExceeded"
     usage_limit_exceeded = "usageLimitExceeded"
+    api_key_spend_limit_exceeded = "apiKeySpendLimitExceeded"
+    project_spend_limit_exceeded = "projectSpendLimitExceeded"
+    organization_spend_limit_exceeded = "organizationSpendLimitExceeded"
     rate_limit_exceeded = "rateLimitExceeded"
     flex_unavailable = "flexUnavailable"
     server_overloaded = "serverOverloaded"
@@ -1037,6 +1040,11 @@ class ConfigReadParams(BaseModel):
     include_layers: Annotated[bool | None, Field(alias="includeLayers")] = None
 
 
+class ConfiguredHookFailurePolicy(Enum):
+    continue_ = "continue"
+    block = "block"
+
+
 class CommandConfiguredHookHandler(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -1052,6 +1060,7 @@ class CommandConfiguredHookHandler(BaseModel):
     async_: Annotated[bool, Field(alias="async")]
     command: str
     command_windows: Annotated[str | None, Field(alias="commandWindows")] = None
+    on_failure: Annotated[ConfiguredHookFailurePolicy | None, Field(alias="onFailure")] = None
     status_message: Annotated[str | None, Field(alias="statusMessage")] = None
     timeout_sec: Annotated[int | None, Field(alias="timeoutSec", ge=0)] = None
     type: Annotated[Literal["command"], Field(title="CommandConfiguredHookHandlerType")]
@@ -1061,7 +1070,16 @@ class McpToolConfiguredHookHandler(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    additional_context_limit: Annotated[
+        int | None,
+        Field(
+            alias="additionalContextLimit",
+            description="Approximate token threshold for spilling plaintext `additionalContext` to disk. Defaults to 2,500. For MCP hooks, `0` and values above 10,000 trigger a warning and use 10,000. Command hooks can disable spilling with `0` or set a higher threshold. The MCP ceiling mirrors the current default tool-output budget and may change in the future. Encrypted hook output has a separate byte limit.",
+            ge=0,
+        ),
+    ] = None
     input: dict[str, Any]
+    on_failure: Annotated[ConfiguredHookFailurePolicy | None, Field(alias="onFailure")] = None
     server: str
     status_message: Annotated[str | None, Field(alias="statusMessage")] = None
     timeout_sec: Annotated[int | None, Field(alias="timeoutSec", ge=0)] = None
@@ -1217,6 +1235,22 @@ class CyberAccessProgram(Enum):
     standard = "standard"
     daybreak_blue = "daybreakBlue"
     daybreak_red = "daybreakRed"
+
+
+class DaybreakAvailability(str, Enum):
+    available = "available"
+    enrollment_required = "enrollmentRequired"
+    unavailable_for_model = "unavailableForModel"
+    default = "default"
+
+    @classmethod
+    def _missing_(cls, value: object) -> DaybreakAvailability | None:
+        if not isinstance(value, str) or not value:
+            return None
+        member = str.__new__(cls, value)
+        member._name_ = value
+        member._value_ = value
+        return member
 
 
 class DeprecationNoticeNotification(BaseModel):
@@ -1660,6 +1694,14 @@ class FsGetMetadataResponse(BaseModel):
             description="File modification time in Unix milliseconds when available, otherwise `0`.",
         ),
     ]
+    size_bytes: Annotated[
+        int | None,
+        Field(
+            alias="sizeBytes",
+            description="Size in bytes if the path resolves to a regular file, otherwise null. Older servers omit this field.",
+            ge=0,
+        ),
+    ] = None
 
 
 class FsReadDirectoryEntry(BaseModel):
@@ -1914,23 +1956,6 @@ class GatewayOAuthCancelResponse(BaseModel):
     )
 
 
-class GatewayOAuthLoginParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    device_auth: Annotated[
-        bool | None,
-        Field(
-            alias="deviceAuth",
-            description="Select device authorization when the server advertises support for it.",
-        ),
-    ] = None
-    model_provider: Annotated[
-        str | None,
-        Field(alias="modelProvider", description="Defaults to the current provider when omitted."),
-    ] = None
-
-
 class GatewayOAuthPrompt(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -1955,6 +1980,22 @@ class GatewayOAuthStatus(Enum):
     started = "started"
     succeeded = "succeeded"
     failed = "failed"
+
+
+class ConfigServerGatewayOAuthTarget(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    kind: Literal["configServer"]
+
+
+class GatewayOAuthTarget(RootModel[ConfigServerGatewayOAuthTarget]):
+    root: Annotated[
+        ConfigServerGatewayOAuthTarget,
+        Field(
+            description="An explicit service to authorize instead of the selected model provider."
+        ),
+    ]
 
 
 class GcpProviderId(RootModel[Literal["gcp"]]):
@@ -2816,6 +2857,14 @@ class McpServerStatusUpdatedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    duration_ms: Annotated[
+        int | None,
+        Field(
+            alias="durationMs",
+            description="Elapsed startup time for a measured attempt. Older servers omit this field.",
+            ge=0,
+        ),
+    ] = None
     environment_id: Annotated[
         str | None,
         Field(
@@ -2941,6 +2990,13 @@ class ModelAccessPrograms(BaseModel):
         populate_by_name=True,
     )
     cyber: Annotated[list[CyberAccessProgram], Field(description="Accepted explicit selections.")]
+    daybreak_availability: Annotated[
+        DaybreakAvailability | None,
+        Field(
+            alias="daybreakAvailability",
+            description="Server-resolved Daybreak availability for this caller and model.",
+        ),
+    ] = "default"
 
 
 class ModelAvailabilityNux(BaseModel):
@@ -3240,10 +3296,6 @@ class NetworkUnixSocketPermission(Enum):
 class NonSteerableTurnKind(Enum):
     review = "review"
     compact = "compact"
-
-
-class NullableGatewayOAuthLoginParams(RootModel[GatewayOAuthLoginParams | None]):
-    root: Annotated[GatewayOAuthLoginParams | None, Field(title="Nullable_GatewayOAuthLoginParams")]
 
 
 class NullableGatewayOAuthReadParams(RootModel[GatewayOAuthReadParams | None]):
@@ -3901,6 +3953,15 @@ class ProjectRoot(BaseModel):
 class ProjectSortKey(Enum):
     position = "position"
     recency_at = "recencyAt"
+
+
+class PromptWellbeingResult(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    input_item_id: Annotated[str, Field(alias="inputItemId")]
+    labels: list[str]
+    scores: dict[str, float]
 
 
 class OpenaiProviderSettings(BaseModel):
@@ -5365,6 +5426,15 @@ class SpendControlLimitSnapshot(BaseModel):
     used: str
 
 
+class StartupGatewayOAuthChangedNotification(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    auth_url: Annotated[str, Field(alias="authUrl")]
+    status: GatewayOAuthStatus
+    target: GatewayOAuthTarget
+
+
 class StrictReviewRequiredNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6002,6 +6072,13 @@ class FileIdThreadItem(BaseModel):
         ),
     ] = None
     id: str
+    image_metadata: Annotated[
+        dict[str, Any] | None,
+        Field(
+            alias="imageMetadata",
+            description="Per-image metadata selected by the backend for the receiving surface.",
+        ),
+    ] = None
     input_images: Annotated[
         list[ImageGenerationInputImage] | None,
         Field(
@@ -6044,6 +6121,13 @@ class ResultThreadItem(BaseModel):
         ),
     ] = None
     id: str
+    image_metadata: Annotated[
+        dict[str, Any] | None,
+        Field(
+            alias="imageMetadata",
+            description="Per-image metadata selected by the backend for the receiving surface.",
+        ),
+    ] = None
     input_images: Annotated[
         list[ImageGenerationInputImage] | None,
         Field(
@@ -6520,27 +6604,6 @@ class TurnInputAcceptedThreadRealtimeItem(BaseModel):
     ]
 
 
-class SessionEndInputSavedThreadRealtimeItem(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: str
-    observed_at_ms: Annotated[
-        int | None,
-        Field(
-            alias="observedAtMs",
-            description="Canonical observation time in Unix milliseconds for eligible voice calls.",
-        ),
-    ] = None
-    realtime_session_id: Annotated[str, Field(alias="realtimeSessionId")]
-    input: str
-    input_item_id: str
-    source_event_ids: list[str]
-    type: Annotated[
-        Literal["sessionEndInputSaved"], Field(title="SessionEndInputSavedThreadRealtimeItemType")
-    ]
-
-
 class ThreadRealtimeItemAddedNotification(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -6577,6 +6640,11 @@ class ThreadRealtimeSdpNotification(BaseModel):
     )
     sdp: str
     thread_id: Annotated[str, Field(alias="threadId")]
+
+
+class ThreadRealtimeSessionInputReason(Enum):
+    chunk = "chunk"
+    session_end = "sessionEnd"
 
 
 class ThreadRealtimeSessionOutcome(Enum):
@@ -7360,11 +7428,6 @@ class WebSearchMode(Enum):
     live = "live"
 
 
-class WebSearchProvider(Enum):
-    standalone = "standalone"
-    search_mcp = "search_mcp"
-
-
 class WebSearchToolConfig(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
@@ -7605,6 +7668,15 @@ class AppTemplateSummary(BaseModel):
     name: str
     reason: AppTemplateUnavailableReason | None = None
     template_id: Annotated[str, Field(alias="templateId")]
+
+
+class AppToolConfig(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    approval_mode: AppToolApproval | None = None
+    approvals_reviewer: ApprovalsReviewer | None = None
+    enabled: bool | None = None
 
 
 class ApplicationNetworkRequirements(BaseModel):
@@ -8252,18 +8324,6 @@ class AccountGatewayOAuthReadRequest(BaseModel):
         Literal["account/gatewayOAuth/read"], Field(title="Account/gatewayOAuth/readRequestMethod")
     ]
     params: GatewayOAuthReadParams | None = None
-
-
-class AccountGatewayOAuthLoginRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[
-        Literal["account/gatewayOAuth/login"],
-        Field(title="Account/gatewayOAuth/loginRequestMethod"),
-    ]
-    params: GatewayOAuthLoginParams | None = None
 
 
 class AccountGatewayOAuthCancelRequest(BaseModel):
@@ -9189,6 +9249,29 @@ class GatewayOAuthChangedNotification(BaseModel):
     status: GatewayOAuthStatus
 
 
+class GatewayOAuthLoginParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    device_auth: Annotated[
+        bool | None,
+        Field(
+            alias="deviceAuth",
+            description="Select device authorization when the server advertises support for it.",
+        ),
+    ] = None
+    model_provider: Annotated[
+        str | None,
+        Field(alias="modelProvider", description="Defaults to the current provider when omitted."),
+    ] = None
+    target: Annotated[
+        GatewayOAuthTarget | None,
+        Field(
+            description="Available only on `--startup-oauth`. Mutually exclusive with `modelProvider`."
+        ),
+    ] = None
+
+
 class GatewayOAuthLoginResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -9304,7 +9387,7 @@ class HookMetadata1(BaseModel):
         int | None,
         Field(
             alias="additionalContextLimit",
-            description="Configured `additionalContext` spill threshold. `null` uses 2,500 tokens; `0` disables spilling.",
+            description="Configured `additionalContext` spill threshold. `null` uses 2,500 approximate tokens. Only command hooks support `0` (no spill) or values above 10,000.",
             ge=0,
         ),
     ] = None
@@ -9341,7 +9424,7 @@ class HookMetadata2(BaseModel):
         int | None,
         Field(
             alias="additionalContextLimit",
-            description="Configured `additionalContext` spill threshold. `null` uses 2,500 tokens; `0` disables spilling.",
+            description="Configured `additionalContext` spill threshold. `null` uses 2,500 approximate tokens. Only command hooks support `0` (no spill) or values above 10,000.",
             ge=0,
         ),
     ] = None
@@ -9378,7 +9461,7 @@ class PromptHookMetadata(BaseModel):
         int | None,
         Field(
             alias="additionalContextLimit",
-            description="Configured `additionalContext` spill threshold. `null` uses 2,500 tokens; `0` disables spilling.",
+            description="Configured `additionalContext` spill threshold. `null` uses 2,500 approximate tokens. Only command hooks support `0` (no spill) or values above 10,000.",
             ge=0,
         ),
     ] = None
@@ -9413,7 +9496,7 @@ class AgentHookMetadata(BaseModel):
         int | None,
         Field(
             alias="additionalContextLimit",
-            description="Configured `additionalContext` spill threshold. `null` uses 2,500 tokens; `0` disables spilling.",
+            description="Configured `additionalContext` spill threshold. `null` uses 2,500 approximate tokens. Only command hooks support `0` (no spill) or values above 10,000.",
             ge=0,
         ),
     ] = None
@@ -9841,6 +9924,10 @@ class NewThreadModelDefaults(BaseModel):
         ReasoningEffort | None, Field(alias="modelReasoningEffort")
     ] = None
     service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
+
+
+class NullableGatewayOAuthLoginParams(RootModel[GatewayOAuthLoginParams | None]):
+    root: Annotated[GatewayOAuthLoginParams | None, Field(title="Nullable_GatewayOAuthLoginParams")]
 
 
 class OtlpHttp(BaseModel):
@@ -11405,6 +11492,28 @@ class RealtimeSessionClosedThreadRealtimeItem(BaseModel):
     ]
 
 
+class SessionInputSavedThreadRealtimeItem(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: str
+    observed_at_ms: Annotated[
+        int | None,
+        Field(
+            alias="observedAtMs",
+            description="Canonical observation time in Unix milliseconds for eligible voice calls.",
+        ),
+    ] = None
+    realtime_session_id: Annotated[str, Field(alias="realtimeSessionId")]
+    input: str
+    input_item_id: str
+    reason: ThreadRealtimeSessionInputReason
+    source_event_ids: list[str]
+    type: Annotated[
+        Literal["sessionInputSaved"], Field(title="SessionInputSavedThreadRealtimeItemType")
+    ]
+
+
 class ThreadRealtimeItem(
     RootModel[
         RealtimeSessionStartedThreadRealtimeItem
@@ -11413,7 +11522,7 @@ class ThreadRealtimeItem(
         | BemItemPromotedThreadRealtimeItem
         | RealtimeSessionClosedThreadRealtimeItem
         | TurnInputAcceptedThreadRealtimeItem
-        | SessionEndInputSavedThreadRealtimeItem
+        | SessionInputSavedThreadRealtimeItem
     ]
 ):
     root: Annotated[
@@ -11423,7 +11532,7 @@ class ThreadRealtimeItem(
         | BemItemPromotedThreadRealtimeItem
         | RealtimeSessionClosedThreadRealtimeItem
         | TurnInputAcceptedThreadRealtimeItem
-        | SessionEndInputSavedThreadRealtimeItem,
+        | SessionInputSavedThreadRealtimeItem,
         Field(
             description="EXPERIMENTAL - a thread-scoped realtime item in the canonical timeline."
         ),
@@ -11817,6 +11926,9 @@ class AgentMessageModeration(BaseModel):
     )
     display: AgentMessageDisplay | None = None
     moderated: bool
+    prompt_wellbeing_results: Annotated[
+        list[PromptWellbeingResult] | None, Field(alias="promptWellbeingResults")
+    ] = None
 
 
 class AppInfo(BaseModel):
@@ -11959,6 +12071,18 @@ class ReviewStartRequest(BaseModel):
     params: ReviewStartParams
 
 
+class AccountGatewayOAuthLoginRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[
+        Literal["account/gatewayOAuth/login"],
+        Field(title="Account/gatewayOAuth/loginRequestMethod"),
+    ]
+    params: GatewayOAuthLoginParams | None = None
+
+
 class ModelProviderConfigWriteRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -12065,12 +12189,6 @@ class Config(BaseModel):
         ),
     ] = None
     browser_use: BrowserUseConfig | None = None
-    client_search_provider: Annotated[
-        WebSearchProvider | None,
-        Field(
-            description="Effective tools.client_search_provider hint. Model-selected providers take precedence."
-        ),
-    ] = None
     compact_prompt: str | None = None
     computer_use: ComputerUseConfig | None = None
     desktop: dict[str, Any] | None = None

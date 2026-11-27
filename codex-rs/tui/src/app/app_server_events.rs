@@ -70,6 +70,9 @@ impl App {
         event: AppServerEvent,
     ) {
         match event {
+            AppServerEvent::CloudInventoryChanged(lifecycle) => {
+                self.invalidate_cloud_inventory(app_server_client, lifecycle.as_deref())
+            }
             AppServerEvent::Lagged { skipped } => {
                 tracing::warn!(
                     skipped,
@@ -196,6 +199,27 @@ impl App {
         app_server_client: &AppServerSession,
         mut notification: ServerNotification,
     ) {
+        if let ServerNotification::FsChanged(change) = &notification
+            && let Ok(request) = uuid::Uuid::parse_str(&change.watch_id)
+        {
+            for doc in self
+                .sidebars
+                .values()
+                .flat_map(|pane| pane.documents.values())
+            {
+                if doc.backend == app_server_client.backend_id()
+                    && let Some((token, refresh)) = &doc.watch
+                    && *token == request
+                    && change.changed_paths.iter().any(|path| {
+                        doc.path
+                            .starts_with(&codex_utils_path_uri::PathUri::from_abs_path(path))
+                    })
+                {
+                    refresh.send_replace(());
+                    break;
+                }
+            }
+        }
         if let ServerNotification::TurnModerationMetadata(metadata) = &mut notification
             && (!super::safety_recourse::supports_server(app_server_client)
                 || self
@@ -292,6 +316,14 @@ impl App {
             return;
         }
         self.handle_agent_picker_visibility_notification(app_server_client, &notification);
+        if let ServerNotificationThreadTarget::Thread(id) = target {
+            self.observe_side_chat_notification(
+                app_server_client,
+                &notification,
+                id,
+                /*displayed*/ true,
+            );
+        }
 
         if let ServerNotification::ThreadStarted(started) = &notification
             && let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -443,6 +475,8 @@ impl App {
                     .auth_mode
                     .is_some_and(AuthMode::has_chatgpt_account);
                 self.account_email_request_id = None;
+                self.chat_widget.clear_account_models();
+                self.model_catalog = self.chat_widget.model_catalog();
                 self.chat_widget.update_account_state(
                     account_display,
                     notification.plan_type,

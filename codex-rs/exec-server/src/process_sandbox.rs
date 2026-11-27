@@ -7,13 +7,12 @@ use crate::process_telemetry::ProcessTelemetry;
 use codex_exec_server_protocol::JSONRPCErrorError;
 use codex_exec_server_protocol::ProcessStartErrorData;
 use codex_file_system::WindowsSandboxSelection;
-use codex_network_proxy::ManagedNetworkSandboxContext;
-use codex_network_proxy::ManagedProxyRouting;
 use codex_network_proxy::NetworkPolicyAuditObserver;
 use codex_network_proxy::NetworkPolicyDecider;
 use codex_network_proxy::NetworkProxy;
 use codex_network_proxy::NetworkProxyHandle;
 use codex_network_proxy::NetworkProxyState;
+use codex_network_proxy::PreparedNetworkRoute;
 use codex_network_proxy::RemoteCredentialBrokerCache;
 use codex_network_proxy::ShellStartupCredentials;
 use codex_sandboxing::SandboxCommand;
@@ -22,6 +21,7 @@ use codex_sandboxing::SandboxManager;
 use codex_sandboxing::SandboxNetwork;
 use codex_sandboxing::SandboxTransformRequest;
 use codex_sandboxing::WrappedSandboxCommand;
+use codex_sandboxing::executor_managed_proxy_routing;
 #[cfg(windows)]
 use codex_shell_command::shell_detect::fallback_powershell_shell_for_windows_sandbox;
 use codex_utils_path_uri::PathUri;
@@ -34,6 +34,7 @@ use crate::protocol::ExecParams;
 use crate::rpc::internal_error;
 use crate::rpc::invalid_params;
 use crate::sandbox_selection::sandbox_selection;
+use crate::sandbox_selection::windows_sandbox_backend;
 
 #[tracing::instrument(
     name = "codex.exec_server.process_prepare_sandbox",
@@ -197,7 +198,7 @@ async fn prepare_managed_network(
 ) -> Result<
     (
         HashMap<String, String>,
-        Option<ManagedNetworkSandboxContext>,
+        Option<PreparedNetworkRoute>,
         Option<NetworkProxyHandle>,
     ),
     JSONRPCErrorError,
@@ -210,32 +211,26 @@ async fn prepare_managed_network(
                 "a mandatory TCP upstream requires an executor-local managed proxy".to_string(),
             ));
         }
-        Ok((env, params.managed_network.clone(), None))
+        let route = params
+            .managed_network
+            .clone()
+            .map(PreparedNetworkRoute::from_portable_context);
+        Ok((env, route, None))
     };
     let Some(launch) = &params.network_proxy else {
         return without_executor_proxy(env);
     };
-    #[cfg(windows)]
-    let routing = match params
-        .sandbox
-        .as_ref()
-        .map(|sandbox| sandbox.windows_sandbox_selection)
-    {
-        None => {
-            // Native Windows commands have no sandbox token SID for shared ingress.
-            let mut native_env = env;
-            codex_network_proxy::strip_managed_proxy_env(&mut native_env);
-            return without_executor_proxy(native_env);
-        }
-        Some(WindowsSandboxSelection::Mxc) => ManagedProxyRouting::DedicatedListeners,
-        Some(
-            WindowsSandboxSelection::Disabled
-            | WindowsSandboxSelection::RestrictedToken
-            | WindowsSandboxSelection::Elevated,
-        ) => ManagedProxyRouting::SharedIngress,
+    let routing = executor_managed_proxy_routing(
+        params
+            .sandbox
+            .as_ref()
+            .map(|sandbox| windows_sandbox_backend(sandbox.windows_sandbox_selection)),
+    );
+    let Some(routing) = routing else {
+        let mut native_env = env;
+        codex_network_proxy::strip_managed_proxy_env(&mut native_env);
+        return without_executor_proxy(native_env);
     };
-    #[cfg(not(windows))]
-    let routing = ManagedProxyRouting::SharedIngress;
     let mut state = NetworkProxyState::from_remote_launch_config(
         launch.clone(),
         codex_utils_path_uri::Platform::native(),

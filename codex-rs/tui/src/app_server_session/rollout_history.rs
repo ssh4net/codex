@@ -26,6 +26,7 @@ use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnItemsView;
 use codex_protocol::ThreadId;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::LegacyAppPathString;
 use color_eyre::eyre::Result;
 
 // Bound recovery to recent messages when item paging is unavailable.
@@ -92,8 +93,8 @@ impl AppServerSession {
             config.approvals_reviewer,
             config.permissions.permission_profile().clone(),
             config.permissions.active_permission_profile(),
-            thread.cwd.clone(),
-            config.workspace_roots.clone(),
+            super::decode_thread_cwd(&thread.cwd, self.path_convention())?,
+            LegacyAppPathString::from_abs_paths(&config.workspace_roots),
             Vec::new(),
             thread.reasoning_effort,
             local_settings,
@@ -199,9 +200,12 @@ impl AppServerSession {
                 HistoryHydrationScope::Initial,
             )
             .await?;
-        let mut started =
-            started_thread_from_resume_response(response, local_settings, ThreadParamsMode::Cloud)
-                .await?;
+        let mut started = started_thread_from_resume_response(
+            response,
+            local_settings,
+            /*cwd_convention*/ None,
+        )
+        .await?;
         scoped.commit_prepared_resume().await.map_err(|err| {
             bootstrap_request_error("thread/resume failed during TUI bootstrap", err)
         })?;
@@ -273,6 +277,31 @@ impl AppServerSession {
         let metadata = Box::pin(self.thread_read(thread_id, /*include_turns*/ false))
             .await
             .ok();
+        // A fresh load applies managed rules. A loaded thread's sandbox summary
+        // cannot confirm its proxy rules or filesystem restrictions.
+        if permission_overrides.confirm_preset
+            && metadata.as_ref().is_none_or(|thread| {
+                thread.status != codex_app_server_protocol::ThreadStatus::NotLoaded
+            })
+        {
+            if config.managed_network_requirements_enabled() {
+                color_eyre::eyre::bail!(
+                    "Cannot verify managed network restrictions for --approve-for-me. Unload the conversation and retry."
+                );
+            }
+            let profile = config.permissions.permission_profile();
+            if profile.to_legacy_sandbox_policy_template().is_err() {
+                // Account for metadata protections on fixed writable roots.
+                let policy = profile.to_legacy_sandbox_policy(config.cwd.as_path())?;
+                if profile.file_system_sandbox_policy()
+                    != codex_protocol::permissions::FileSystemSandboxPolicy::from(&policy)
+                {
+                    color_eyre::eyre::bail!(
+                        "Cannot verify sandbox restrictions for --approve-for-me."
+                    );
+                }
+            }
+        }
         let known_legacy = cached_legacy
             && (!self.uses_embedded_app_server()
                 || (rollout_maintenance_guard.is_some()
@@ -283,6 +312,7 @@ impl AppServerSession {
             rollout_maintenance_guard = None;
         }
         let request_id = self.next_request_id();
+        let exclude_turns = params.exclude_turns;
         let resume_response = self
             .request_handle
             .request_typed(ClientRequest::ThreadResume {
@@ -291,7 +321,7 @@ impl AppServerSession {
             })
             .await;
         drop(rollout_maintenance_guard);
-        let response: ThreadResumeResponse = match resume_response {
+        let mut response: ThreadResumeResponse = match resume_response {
             Ok(response) => response,
             Err(TypedRequestError::Server { source, .. })
                 if params.exclude_turns && is_history_pagination_unsupported(&source) =>
@@ -313,6 +343,36 @@ impl AppServerSession {
                 ));
             }
         };
+        if permission_overrides.confirm_preset
+            && let Some(settings) =
+                crate::resume_permissions::initial_resume_update(&config, &response)?
+        {
+            // A loaded thread ignores resume overrides. Read back the effective
+            // settings after the update, before releasing the initial prompt.
+            if !self.thread_settings_update(settings).await? {
+                color_eyre::eyre::bail!(
+                    "The server cannot apply --approve-for-me to this conversation."
+                );
+            }
+            let request_id = self.next_request_id();
+            response = self
+                .request_handle
+                .request_typed(ClientRequest::ThreadResume {
+                    request_id,
+                    params: ThreadResumeParams {
+                        thread_id: thread_id.to_string(),
+                        exclude_turns: exclude_turns
+                            && self.history_support == ThreadHistorySupport::Paginated,
+                        ..Default::default()
+                    },
+                })
+                .await?;
+            if crate::resume_permissions::initial_resume_update(&config, &response)?.is_some() {
+                color_eyre::eyre::bail!(
+                    "The server did not confirm the requested permissions for --approve-for-me."
+                );
+            }
+        }
         self.finish_thread_resume(
             local_settings,
             &config,
@@ -343,15 +403,14 @@ impl AppServerSession {
             scope,
         )
         .await?;
+        self.restore_saved_chat_title(config.codex_home.as_path(), thread_id, &mut response.thread)
+            .await;
         let fork_parent_title = self
             .fork_parent_title_from_app_server(response.thread.forked_from_id.as_deref())
             .await;
-        let mut started = started_thread_from_resume_response(
-            response,
-            local_settings,
-            self.thread_params_mode(),
-        )
-        .await?;
+        let mut started =
+            started_thread_from_resume_response(response, local_settings, self.path_convention())
+                .await?;
         started.session.fork_parent_title = fork_parent_title;
         if self.task_tools_available(thread_id) {
             self.remember_task_tool_thread(thread_id);

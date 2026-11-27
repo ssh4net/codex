@@ -8,9 +8,9 @@ expression: "render_bottom_popup(&app.chat_widget, 100)"
       Tasks                                               │ Task details
   /tmp/project  2                                         │
     ● New task                                            │ Selected task
-  › ○ Selected task                                       │ ○ Ready
-                                                          │
-                                                          │ Model: Unknown
+      Working                                             │ ○ Ready
+  › ○ Selected task                                       │
+      Ready                                               │ Model: Unknown
                                                           │ Reasoning: Unknown
                                                           │
                                                           │ Project
@@ -25,4 +25,4 @@ expression: "render_bottom_popup(&app.chat_widget, 100)"
                                                           │
                                                           │
                                                           │
-  Service v2.0.0 ≠ Codex CLI v0.171.0-alpha.14 · /daemon
+  Service v2.0.0 ≠ Codex CLI v0.174.0-alpha.9 · /daemon

@@ -243,6 +243,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 name: update.server,
                 environment_id: update.environment_id,
                 status,
+                duration_ms: update.duration_ms,
                 error,
                 failure_reason,
             };
@@ -485,7 +486,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                 if matches!(
                     &item.content,
                     codex_protocol::realtime::RealtimeItemContent::TurnInputAccepted { .. }
-                        | codex_protocol::realtime::RealtimeItemContent::SessionEndInputSaved { .. }
+                        | codex_protocol::realtime::RealtimeItemContent::SessionInputSaved { .. }
                 ) => {}
             RealtimeEvent::HistoryItemStarted(item) => {
                 outgoing
@@ -1134,6 +1135,9 @@ pub(crate) async fn apply_bespoke_event_handling(
             };
             let dynamic_tool_call_params = match &event.item {
                 CoreTurnItem::DynamicToolCall(item) => Some(DynamicToolCallParams {
+                    supported_result_format: Some(
+                        codex_app_server_protocol::DynamicToolResultFormat::StructuredContent,
+                    ),
                     thread_id: conversation_id.to_string(),
                     turn_id: event.turn_id.clone(),
                     call_id: item.id.clone(),
@@ -1320,7 +1324,13 @@ pub(crate) async fn apply_bespoke_event_handling(
             let (mut config_snapshot, selected_service_tier) =
                 conversation.resume_config_snapshot().await;
             config_snapshot.service_tier = selected_service_tier;
-            let thread_settings = thread_settings_from_config_snapshot(&config_snapshot);
+            let thread_settings = match thread_settings_from_config_snapshot(&config_snapshot) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    tracing::warn!(%conversation_id, message = %error.message, "cannot publish thread settings");
+                    return;
+                }
+            };
             let changed = {
                 let mut state = thread_state.lock().await;
                 state.note_thread_settings(thread_settings.clone())
@@ -3493,6 +3503,9 @@ mod tests {
         assert_eq!(
             params,
             DynamicToolCallParams {
+                supported_result_format: Some(
+                    codex_app_server_protocol::DynamicToolResultFormat::StructuredContent
+                ),
                 thread_id: conversation_id.to_string(),
                 turn_id: "turn-1".to_string(),
                 call_id: "dynamic-1".to_string(),

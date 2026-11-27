@@ -1,5 +1,6 @@
-//! Lay out prepared text and nested rows within a terminal viewport.
+//! Lay out prepared text, rows, and columns within a terminal viewport.
 
+mod flex;
 mod prepare;
 mod text;
 
@@ -9,7 +10,6 @@ use self::text::Chunk;
 use self::text::Paint;
 use self::text::visit_chunks;
 use super::MAX_TEXT_BYTES;
-use super::RowWrap;
 use super::TextProps;
 use super::TextWeight;
 use super::UiTree;
@@ -77,20 +77,70 @@ impl PreparedUiTree {
 #[derive(Clone, Copy)]
 enum Fragment<'a> {
     Text(&'a [Chunk], usize),
+    Padding(usize, &'a Paint),
     Gap(usize, &'a Paint),
+    /// The visible background of a flex item counts even on an otherwise blank line.
+    Background(usize, &'a Paint),
+    /// A vertical gap takes up a line without advancing the horizontal position.
+    BlankLine,
+    Ellipsis(&'a Paint),
 }
 
 impl<'a> Fragment<'a> {
     fn width(self) -> usize {
         match self {
-            Self::Text(_, width) | Self::Gap(width, _) => width,
+            Self::Text(_, width)
+            | Self::Padding(width, _)
+            | Self::Gap(width, _)
+            | Self::Background(width, _) => width,
+            Self::BlankLine => 0,
+            Self::Ellipsis(_) => 1,
         }
     }
 
-    fn visit(self, limit: usize, mut draw: impl FnMut(usize, &str, usize, &'a Paint)) -> usize {
+    fn has_content(self) -> bool {
+        self.width() > 0
+            && !matches!(
+                self,
+                Self::Padding(..) | Self::Gap(..) | Self::Background(..)
+            )
+    }
+
+    fn prefix(self, limit: usize, cut: text::Cut) -> Self {
+        if self.width() <= limit {
+            return self;
+        }
         match self {
-            Self::Text(chunks, _) => visit_chunks(chunks, limit, draw),
-            Self::Gap(width, paint) => {
+            Self::Text(chunks, _) => {
+                Self::Text(chunks, visit_chunks(chunks, limit, cut, |_, _, _, _| {}))
+            }
+            Self::Padding(_, paint) => Self::Padding(limit, paint),
+            Self::Gap(_, paint) => Self::Gap(limit, paint),
+            Self::Background(_, paint) => Self::Background(limit, paint),
+            Self::Ellipsis(_) | Self::BlankLine => Self::BlankLine,
+        }
+    }
+
+    fn visit(
+        self,
+        limit: usize,
+        cut: text::Cut,
+        mut draw: impl FnMut(usize, &str, usize, &'a Paint),
+    ) -> usize {
+        match self {
+            Self::Ellipsis(paint) => {
+                if limit > 0 {
+                    draw(0, "…", 1, paint);
+                    1
+                } else {
+                    0
+                }
+            }
+            Self::Text(chunks, width) => visit_chunks(chunks, limit.min(width), cut, draw),
+            Self::BlankLine => 0,
+            Self::Padding(width, paint)
+            | Self::Gap(width, paint)
+            | Self::Background(width, paint) => {
                 const SPACES: &str = "                                ";
                 let end = width.min(limit);
                 for start in (0..end).step_by(SPACES.len()) {
@@ -108,12 +158,48 @@ type Visit<'a, 'b> = dyn FnMut(usize, Fragment<'a>) + 'b;
 /// Only the fragment that reaches the right edge must wait until overflow is known.
 #[derive(Default)]
 struct Row<'a> {
+    ends_in_marker: bool,
+    content_before_edge: bool,
     width: usize,
     edge: Option<(usize, Fragment<'a>)>,
     last_paint: Option<&'a Paint>,
 }
 
 type Draw<'a> = dyn FnMut(usize, usize, &str, usize, &Paint) + 'a;
+
+#[derive(Clone, Copy)]
+struct AvailableWidth {
+    cells: usize,
+    // Cells remaining in the viewport after ancestor offsets, before flex sizing.
+    visible: usize,
+    in_aligned_row: bool,
+    // A row used as a flex item has an allocated width, unlike the root viewport.
+    fill_background: bool,
+    height: Height,
+}
+
+#[derive(Clone, Copy)]
+enum Height {
+    // Intrinsic height only. Count gaps arithmetically and skip nested stretch passes.
+    Measure,
+    Grow(usize),
+}
+
+impl Height {
+    fn extra(self) -> usize {
+        match self {
+            Self::Grow(extra) => extra,
+            Self::Measure => 0,
+        }
+    }
+
+    fn with_extra(self, extra: usize) -> Self {
+        match self {
+            Self::Grow(_) => Self::Grow(extra),
+            Self::Measure => Self::Measure,
+        }
+    }
+}
 
 fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<'_>>) -> Size {
     let Some(root) = root else {
@@ -125,30 +211,51 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
         return Size::default();
     }
     let mut rows = Vec::<Row>::new();
-    let total = layout_node(root, width, height + 1, &mut |y, fragment| {
-        if y >= height {
-            return;
-        }
-        if rows.len() <= y {
-            rows.resize_with(y + 1, Row::default);
-        }
-        let row = &mut rows[y];
-        let start = row.width;
-        row.width += fragment.width();
-        if start < width {
-            if row.width >= width {
-                row.edge = Some((start, fragment));
-            } else if let Some(draw) = draw.as_deref_mut() {
-                fragment.visit(usize::MAX, |offset, text, cells, paint| {
-                    draw(y, start + offset, text, cells, paint);
-                    row.last_paint = Some(paint);
-                });
+    let available = AvailableWidth {
+        cells: width,
+        visible: width,
+        in_aligned_row: false,
+        fill_background: false,
+        height: Height::Grow(0),
+    };
+    let total = layout_visible(
+        root,
+        available,
+        height,
+        /*marker*/ None,
+        &mut |y, fragment| {
+            if rows.len() <= y {
+                rows.resize_with(y + 1, Row::default);
             }
-        }
-    });
+            let row = &mut rows[y];
+            let start = row.width;
+            row.width += fragment.width();
+            if fragment.width() > 0 {
+                row.ends_in_marker = matches!(fragment, Fragment::Ellipsis(_));
+            }
+            if row.width < width {
+                row.content_before_edge |= fragment.has_content();
+            }
+            if start < width {
+                if row.width >= width {
+                    row.edge = Some((start, fragment));
+                } else if let Some(draw) = draw.as_deref_mut() {
+                    fragment.visit(
+                        usize::MAX,
+                        text::Cut::Viewport,
+                        |offset, text, cells, paint| {
+                            draw(y, start + offset, text, cells, paint);
+                            row.last_paint = Some(paint);
+                        },
+                    );
+                }
+            }
+        },
+    );
     let mut measured = Size::new(0, total.min(height) as u16);
     for (y, row) in rows.into_iter().enumerate() {
-        let clipped = row.width > width || (y + 1 == height && total > height);
+        let clipped =
+            row.width > width || (y + 1 == height && total > height && !row.ends_in_marker);
         let mut end = row.width;
         let mut last_paint = row.last_paint;
         if clipped && width == 1 {
@@ -158,8 +265,15 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
             && (clipped || draw.is_some())
         {
             let limit = width - usize::from(clipped) - start;
+            let cut = if clipped {
+                text::Cut::LineClamp {
+                    prior_content: row.content_before_edge,
+                }
+            } else {
+                text::Cut::Viewport
+            };
             end = start
-                + edge.visit(limit, |offset, text, cells, paint| {
+                + edge.visit(limit, cut, |offset, text, cells, paint| {
                     if let Some(draw) = draw.as_deref_mut() {
                         draw(y, start + offset, text, cells, paint);
                     }
@@ -179,99 +293,104 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
     measured
 }
 
+// On the last visible line, alignment padding can give up a cell for the vertical
+// overflow marker. Defer the suffix starting at that padding until we see the next line.
+fn layout_visible<'a>(
+    root: &'a PreparedNode,
+    width: AvailableWidth,
+    height: usize,
+    marker: Option<&'a Paint>,
+    visit: &mut Visit<'a, '_>,
+) -> usize {
+    let mut tail = Vec::new();
+    let mut padding = None;
+    let mut last_width = 0;
+    let total = layout_node(root, width, height + 1, &mut |y, fragment| {
+        if y >= height {
+            return;
+        }
+        if y + 1 == height {
+            last_width += fragment.width();
+            if matches!(fragment, Fragment::Padding(cells, _) if cells > 0) {
+                padding = Some(tail.len());
+            }
+            if marker.is_some() || padding.is_some() {
+                tail.push(fragment);
+                return;
+            }
+        }
+        visit(y, fragment);
+    });
+    let marked = tail
+        .iter()
+        .rev()
+        .find(|f| f.width() > 0)
+        .is_some_and(|f| matches!(f, Fragment::Ellipsis(_)));
+    let clipped = total > height && (!marked || last_width > width.cells);
+    if clipped
+        && last_width == width.cells
+        && let Some(index) = padding
+        && let Fragment::Padding(cells, _) = &mut tail[index]
+    {
+        *cells -= 1;
+    }
+    if let Some(marker) = marker.filter(|_| clipped && width.cells > 0) {
+        let mut remaining = width.cells - 1;
+        let mut prior_content = false;
+        for fragment in tail {
+            let prefix = fragment.prefix(remaining, text::Cut::LineClamp { prior_content });
+            prior_content |= prefix.has_content();
+            visit(height - 1, prefix);
+            remaining -= prefix.width();
+            if prefix.width() < fragment.width() {
+                break;
+            }
+        }
+        visit(height - 1, Fragment::Ellipsis(marker));
+        return height;
+    }
+    for fragment in tail {
+        visit(height - 1, fragment);
+    }
+    total
+}
+
 fn layout_node<'a>(
     node: &'a PreparedNode,
-    width: usize,
+    width: AvailableWidth,
     limit: usize,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
     match &node.kind {
+        NodeKind::Empty | NodeKind::Spacer => 0,
+        NodeKind::Clamped {
+            content,
+            max_lines,
+            marker,
+        } => {
+            if *max_lines >= limit as u64 {
+                layout_node(content, width, limit, visit)
+            } else {
+                let height = *max_lines as usize;
+                if matches!(width.height, Height::Measure) {
+                    layout_node(content, width, height, visit)
+                } else {
+                    layout_visible(content, width, height, Some(marker), visit).min(height)
+                }
+            }
+        }
         NodeKind::Text(text) => text.layout(width, limit, visit),
-        NodeKind::Row {
+        NodeKind::Col {
             children,
             gap,
-            wrap,
+            spacers,
+        } => flex::column(children, *gap, *spacers, width, limit, visit),
+        NodeKind::Row {
+            children,
+            props,
             paint,
-        } => {
-            let gap = (*gap).min((width + 1) as u64) as usize;
-            let mut y = 0;
-            let mut start = 0;
-            let mut used = 0;
-            for (i, child) in children.iter().enumerate() {
-                let preferred = child.widths.preferred.min((width + 1) as u64) as usize;
-                if *wrap == RowWrap::Wrap && i > start && used + gap + preferred > width {
-                    y += layout_band(
-                        &children[start..i],
-                        width,
-                        limit - y,
-                        gap,
-                        paint,
-                        &mut |row, part| visit(y + row, part),
-                    );
-                    if y == limit {
-                        return y;
-                    }
-                    start = i;
-                    used = 0;
-                }
-                if i > start {
-                    used += gap;
-                }
-                used += preferred;
-            }
-            y + layout_band(
-                &children[start..],
-                width,
-                limit - y,
-                gap,
-                paint,
-                &mut |row, part| visit(y + row, part),
-            )
-        }
+        } => flex::row(children, props, paint, width, limit, visit),
     }
-}
-
-fn layout_band<'a>(
-    children: &'a [PreparedNode],
-    width: usize,
-    limit: usize,
-    gap: usize,
-    paint: &'a Paint,
-    visit: &mut Visit<'a, '_>,
-) -> usize {
-    let bounded = |cells: u64| cells.min((width + 1) as u64) as usize;
-    let mut reserved = children
-        .iter()
-        .map(|c| bounded(c.widths.minimum))
-        .sum::<usize>()
-        + gap * children.len().saturating_sub(1);
-    let mut offset = 0usize;
-    let mut ends = Vec::new();
-    for child in children {
-        let minimum = bounded(child.widths.minimum);
-        reserved -= minimum;
-        let available = bounded(child.widths.preferred)
-            .min(width.saturating_sub(offset + reserved))
-            .max(minimum);
-        layout_node(child, available.clamp(1, width), limit, &mut |y, part| {
-            if y >= ends.len() {
-                ends.resize(y + 1, 0);
-            }
-            let end = &mut ends[y];
-            let start = offset.min(width + 1);
-            if start > *end {
-                visit(y, Fragment::Gap(start - *end, paint));
-                *end = start;
-            }
-            if offset <= width {
-                visit(y, part);
-                *end += part.width();
-            }
-        });
-        offset += available + gap;
-        reserved = reserved.saturating_sub(gap);
-    }
-    ends.len()
 }
 
 pub(crate) fn sanitize_leaf(mut raw: String) -> String {
@@ -300,6 +419,7 @@ pub(crate) fn sanitize_leaf(mut raw: String) -> String {
 
 impl TextProps {
     fn apply_to(&self, paint: &mut Paint) {
+        paint.preserve_whitespace |= self.preserve_whitespace && self.max_lines.is_none();
         if let Some(color) = self.color {
             paint.foreground = Some(color);
         }

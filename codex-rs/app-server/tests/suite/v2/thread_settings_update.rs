@@ -87,8 +87,8 @@ url = "ws://127.0.0.1:2"
     let started: ThreadStartResponse = mcp.read_response(request_id).await?;
     let environment_a = ThreadEnvironment {
         environment_id: "remote-a".to_string(),
-        cwd: started.cwd.clone().into(),
-        runtime_workspace_roots: vec![started.cwd.clone().into()],
+        cwd: started.cwd.clone(),
+        runtime_workspace_roots: vec![started.cwd.clone()],
     };
     let environment_b = ThreadEnvironment {
         environment_id: "remote-b".to_string(),
@@ -520,7 +520,7 @@ async fn thread_settings_update_cwd_retargets_default_environment() -> Result<()
     let updated = read_thread_settings_updated(&mut mcp).await?;
     assert_eq!(updated.thread_settings.cwd.as_path(), workspace.path());
 
-    start_text_turn(&mut mcp, thread.id).await?;
+    start_text_turn(&mut mcp, thread.id.clone()).await?;
     timeout(
         DEFAULT_TIMEOUT,
         mcp.read_stream_until_notification_message("turn/completed"),
@@ -547,6 +547,15 @@ async fn thread_settings_update_cwd_retargets_default_environment() -> Result<()
         )),
         "default workspace root should use the updated cwd: {environment_context}"
     );
+
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: thread.id,
+            ..Default::default()
+        })
+        .await?;
+    let fork: ThreadForkResponse = timeout(DEFAULT_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert_eq!(fork.cwd.as_path(), workspace.path());
 
     Ok(())
 }

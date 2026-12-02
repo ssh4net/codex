@@ -1061,13 +1061,21 @@ impl InterAgentCommunication {
     }
 
     pub fn to_model_input_item(&self) -> ResponseItem {
+        if self.trigger_turn {
+            self.render_model_input_item("NEW_TASK")
+        } else {
+            self.to_model_input_item_as_message()
+        }
+    }
+
+    /// Render ordinary mail even when its delivery starts a turn.
+    pub fn to_model_input_item_as_message(&self) -> ResponseItem {
+        self.render_model_input_item("MESSAGE")
+    }
+
+    fn render_model_input_item(&self, message_type: &str) -> ResponseItem {
         let content = match &self.encrypted_content {
             Some(encrypted_content) => {
-                let message_type = if self.trigger_turn {
-                    "NEW_TASK"
-                } else {
-                    "MESSAGE"
-                };
                 vec![
                     AgentMessageInputContent::InputText {
                         text: format!(
@@ -1776,17 +1784,9 @@ pub enum EventMsg {
 }
 
 impl EventMsg {
-    /// Returns the ID and start time of the command this approval opens.
-    /// Stdin and network reviews have their own prompts for an existing operation.
-    pub fn command_approval_start(&self) -> Option<(&str, i64)> {
+    /// Returns the command item first exposed by a Guardian assessment.
+    pub fn guardian_command_start(&self) -> Option<(&str, i64)> {
         match self {
-            Self::ExecApprovalRequest(request)
-                if request.kind == crate::approvals::ExecApprovalKind::Command
-                    && request.approval_id.is_none()
-                    && request.network_approval_context.is_none() =>
-            {
-                Some((&request.call_id, request.started_at_ms))
-            }
             Self::GuardianAssessment(assessment)
                 if assessment.status == GuardianAssessmentStatus::InProgress
                     && matches!(
@@ -2626,6 +2626,9 @@ pub struct TokenUsageRecord {
     pub session_id: SessionId,
     pub root_turn_id: String,
     pub response_id: String,
+    /// Model selected for this sampling request. Compaction uses the model selected at turn start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub usage: TokenUsage,
     pub turn_token_usage: TokenUsage,
     pub thread_token_usage: TokenUsage,
@@ -2765,8 +2768,19 @@ pub struct CreditsSnapshot {
     pub balance: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/", rename_all = "camelCase")]
+pub enum SpendControlUnit {
+    #[default]
+    Credit,
+    Usd,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
 pub struct SpendControlLimitSnapshot {
+    #[serde(default)]
+    pub unit: SpendControlUnit,
     pub limit: String,
     pub used: String,
     pub remaining_percent: i32,
@@ -3512,6 +3526,14 @@ pub enum MultiAgentVersion {
     Disabled,
     V1,
     V2,
+    V3,
+}
+
+impl MultiAgentVersion {
+    /// Whether this version uses path-addressed workers with turn-scoped execution slots.
+    pub fn uses_v2_runtime(self) -> bool {
+        matches!(self, Self::V2 | Self::V3)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]

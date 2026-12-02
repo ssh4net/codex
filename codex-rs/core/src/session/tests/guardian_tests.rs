@@ -1107,6 +1107,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id.clone(),
                 Some(current_turn.sub_id.clone()),
                 ReviewDecision::Abort,
+                /*submissions*/ None,
             )
             .await;
         session
@@ -1114,6 +1115,7 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
                 approval.call_id,
                 Some(approval.turn_id),
                 ReviewDecision::Approved,
+                /*submissions*/ None,
             )
             .await;
     };
@@ -1406,6 +1408,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         code_mode_session_provider: Arc::new(codex_code_mode::DisabledCodeModeSessionProvider),
         extensions: codex_extension_api::empty_extension_registry(),
         conversation_history: InitialHistory::New,
+        create_preparation: None,
         resume_preparation: None,
         history_initialization: HistoryInitialization::New,
         disabled_plugin_ids: None,

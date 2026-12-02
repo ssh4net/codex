@@ -1,17 +1,14 @@
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
-use sqlx::AssertSqlSafe;
 use sqlx::Connection;
 use sqlx::Row;
-use sqlx::SqlSafeStr;
-use sqlx::migrate::Migration;
+use sqlx::migrate::MigrateError;
 use sqlx::migrate::Migrator;
 use std::borrow::Cow;
 
 use super::STATE_MIGRATOR;
 use super::THREAD_HISTORY_MIGRATOR;
-use super::repair_legacy_recency_migration_version;
-use super::run_migrations_with_line_ending_compatibility;
+use super::with_opposite_line_endings;
 use crate::PINNED_THREAD_SECTION_ID;
 use crate::PINNED_THREAD_SECTION_NAME;
 
@@ -921,243 +918,132 @@ INSERT INTO threads (
 }
 
 #[tokio::test]
-async fn repairs_recency_migration_that_was_applied_as_version_38() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
-        .await
-        .expect("sqlite home should be created");
-    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
-        let _ = std::fs::remove_dir_all(sqlite_home);
-    });
-    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let state_path = sqlite.state_db_path();
-    let pool = sqlite
-        .open_read_write_pool(&state_path)
-        .await
-        .expect("sqlite database should open");
-    migrator_through(/*version*/ 37)
-        .run(&pool)
-        .await
-        .expect("pre-recency migrations should apply");
-
-    let recency_migration = STATE_MIGRATOR
-        .migrations
+async fn repairs_recency_migration_that_was_applied_as_version_38() -> anyhow::Result<()> {
+    let recency = STATE_MIGRATOR
         .iter()
         .find(|migration| migration.version == 39)
         .expect("recency migration should exist");
-    let mut legacy_migrations = STATE_MIGRATOR
-        .migrations
-        .iter()
-        .filter(|migration| migration.version <= 37)
-        .cloned()
-        .collect::<Vec<_>>();
-    legacy_migrations.push(Migration::new(
-        38,
-        recency_migration.description.clone(),
-        recency_migration.migration_type,
-        recency_migration.sql.clone(),
-        recency_migration.no_tx,
-    ));
-    let legacy_recency_migrator = Migrator::with_migrations(legacy_migrations);
-    legacy_recency_migrator
-        .run(&pool)
-        .await
-        .expect("legacy recency migration should apply as version 38");
+    for mut legacy in [recency.clone(), with_opposite_line_endings(recency)] {
+        let home = tempfile::tempdir()?;
+        let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+        let mut migrations = migrator_through(/*version*/ 37).migrations.into_owned();
+        let recency_checksum = legacy.checksum.clone();
+        legacy.version = 38;
+        migrations.push(legacy);
+        let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+        Migrator::with_migrations(migrations).run(&pool).await?;
+        pool.close().await;
 
-    repair_legacy_recency_migration_version(&pool, &STATE_MIGRATOR)
-        .await
-        .expect("legacy migration history should be repaired");
-    STATE_MIGRATOR
-        .run(&pool)
-        .await
-        .expect("current migrations should apply after repair");
-
-    let applied = sqlx::query(
-        "SELECT version, checksum FROM _sqlx_migrations WHERE version >= 38 ORDER BY version",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("applied migrations should load")
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<i64, _>("version"),
-            row.get::<Vec<u8>, _>("checksum"),
+        let pool = sqlite
+            .open_state_db(
+                &super::runtime_state_migrator(),
+                /*telemetry_override*/ None,
+            )
+            .await?;
+        let applied: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT version, checksum FROM _sqlx_migrations WHERE version >= 38 ORDER BY version",
         )
-    })
-    .collect::<Vec<_>>();
-    let expected = STATE_MIGRATOR
-        .migrations
+        .fetch_all(&pool)
+        .await?;
+        let expected = STATE_MIGRATOR
+            .iter()
+            .filter(|migration| migration.version >= 38)
+            .map(|migration| {
+                let checksum = if migration.version == 39 {
+                    &recency_checksum
+                } else {
+                    &migration.checksum
+                };
+                (migration.version, checksum.to_vec())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(applied, expected);
+        pool.close().await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn opposite_line_endings_survive_upgrade_and_reopen_with_an_active_writer()
+-> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+    let old = Migrator::with_migrations(
+        migrator_through(/*version*/ 2)
+            .iter()
+            .map(with_opposite_line_endings)
+            .collect(),
+    );
+    let current = super::runtime_state_migrator();
+    assert_ne!(old.migrations[0].checksum, current.migrations[0].checksum);
+    let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+    old.run(&pool).await?;
+    pool.close().await;
+
+    let pool = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
+        .await?;
+    let mut connection = pool.acquire().await?;
+    let writer = connection.begin_with("BEGIN IMMEDIATE").await?;
+    let reopened = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
+        .await?;
+    let applied: Vec<(i64, Vec<u8>)> =
+        sqlx::query_as("SELECT version, checksum FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&reopened)
+            .await?;
+    let expected = old
         .iter()
-        .filter(|migration| migration.version >= 38)
+        .chain(current.iter().skip(2))
         .map(|migration| (migration.version, migration.checksum.to_vec()))
         .collect::<Vec<_>>();
     assert_eq!(applied, expected);
 
+    writer.rollback().await?;
+    drop(connection);
+    reopened.close().await;
     pool.close().await;
+    Ok(())
 }
 
 #[tokio::test]
-async fn repair_recency_migration_succeeds_while_another_connection_holds_writer_slot() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
-        .await
-        .expect("sqlite home should be created");
-    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
-        let _ = std::fs::remove_dir_all(sqlite_home);
-    });
-    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let state_path = sqlite.state_db_path();
-    let pool = sqlite
-        .open_read_write_pool(&state_path)
-        .await
-        .expect("database should open");
-    STATE_MIGRATOR
-        .run(&pool)
-        .await
-        .expect("current migrations should apply");
-    let read_pool = sqlite
-        .open_read_only_pool(&state_path, /*busy_timeout*/ None)
-        .await
-        .expect("read-only pool should open");
-    let mut write_connection = pool.acquire().await.expect("write connection should open");
-    let write_transaction = write_connection
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .expect("write transaction should acquire the writer slot");
-
-    let repair_result = repair_legacy_recency_migration_version(&read_pool, &STATE_MIGRATOR).await;
-
-    write_transaction
-        .rollback()
-        .await
-        .expect("write transaction should roll back");
-    drop(write_connection);
-    read_pool.close().await;
-    pool.close().await;
-    repair_result.expect("current migration history should not need the writer slot");
-}
-
-#[tokio::test]
-async fn repairs_migration_checksums_from_crlf_checkout_without_losing_data() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
-        .await
-        .expect("sqlite home should be created");
-    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
-        let _ = std::fs::remove_dir_all(sqlite_home);
-    });
-    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let pool = sqlite
-        .open_read_write_pool(&sqlite.state_db_path())
-        .await
-        .expect("sqlite database should open");
-    migrator_through(/*version*/ 1)
-        .run(&pool)
-        .await
-        .expect("first migration should apply");
-    sqlx::query(
-        r#"
-INSERT INTO threads (
-    id, rollout_path, created_at, updated_at, source, model_provider, cwd,
-    title, sandbox_policy, approval_mode
-) VALUES ('preserved', '/tmp/preserved.jsonl', 1, 2, 'cli', 'openai', '/tmp',
-          'preserved thread', 'read-only', 'on-request')
-        "#,
-    )
-    .execute(&pool)
-    .await
-    .expect("existing thread should insert");
-
-    let migration = STATE_MIGRATOR
-        .migrations
-        .iter()
-        .find(|migration| migration.version == 1)
-        .expect("first migration should exist");
-    let crlf_migration = Migration::new(
-        migration.version,
-        migration.description.clone(),
-        migration.migration_type,
-        AssertSqlSafe(migration.sql.as_str().replace('\n', "\r\n")).into_sql_str(),
-        migration.no_tx,
-    );
-    assert_ne!(crlf_migration.checksum, migration.checksum);
-    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = ?")
-        .bind(crlf_migration.checksum.as_ref())
-        .bind(migration.version)
+async fn opposite_line_endings_do_not_hide_other_migration_errors() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    let sqlite = crate::SqliteConfig::new_for_testing(home.path().abs());
+    let pool = sqlite.open_read_write_pool(&sqlite.state_db_path()).await?;
+    let mut old = migrator_through(/*version*/ 2);
+    let first = &mut old.migrations.to_mut()[0];
+    *first = with_opposite_line_endings(first);
+    old.run(&pool).await?;
+    // A recognized checksum for one version is invalid for a different version.
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 2")
+        .bind(old.migrations[0].checksum.as_ref())
         .execute(&pool)
+        .await?;
+    let current = super::runtime_state_migrator();
+    let error = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
         .await
-        .expect("simulated CRLF checksum should be stored");
+        .unwrap_err();
+    assert!(matches!(
+        error.root_cause().downcast_ref::<MigrateError>(),
+        Some(MigrateError::VersionMismatch(2))
+    ));
 
-    run_migrations_with_line_ending_compatibility(&pool, &STATE_MIGRATOR)
-        .await
-        .expect("CRLF-only checksum mismatch should be repaired");
-
-    let repaired_checksum =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT checksum FROM _sqlx_migrations WHERE version = ?")
-            .bind(migration.version)
-            .fetch_one(&pool)
-            .await
-            .expect("repaired checksum should load");
-    let preserved_thread_count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM threads WHERE id = 'preserved' AND title = 'preserved thread'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("existing thread should remain readable");
-    assert_eq!(repaired_checksum, migration.checksum.as_ref());
-    assert_eq!(preserved_thread_count, 1);
-
-    pool.close().await;
-}
-
-#[tokio::test]
-async fn rejects_non_line_ending_migration_checksum_mismatch_without_repairing_it() {
-    let sqlite_home = crate::runtime::test_support::unique_temp_dir();
-    tokio::fs::create_dir_all(&sqlite_home)
-        .await
-        .expect("sqlite home should be created");
-    let _cleanup = scopeguard::guard(sqlite_home.clone(), |sqlite_home| {
-        let _ = std::fs::remove_dir_all(sqlite_home);
-    });
-    let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let pool = sqlite
-        .open_read_write_pool(&sqlite.state_db_path())
-        .await
-        .expect("sqlite database should open");
-    migrator_through(/*version*/ 1)
-        .run(&pool)
-        .await
-        .expect("first migration should apply");
-    let invalid_checksum = vec![0; 48];
-    sqlx::query("UPDATE _sqlx_migrations SET checksum = ? WHERE version = 1")
-        .bind(&invalid_checksum)
+    sqlx::query("UPDATE _sqlx_migrations SET checksum = ?, success = 0 WHERE version = 2")
+        .bind(old.migrations[1].checksum.as_ref())
         .execute(&pool)
+        .await?;
+    let error = sqlite
+        .open_state_db(&current, /*telemetry_override*/ None)
         .await
-        .expect("invalid checksum should be stored for this test");
-
-    let error = run_migrations_with_line_ending_compatibility(&pool, &STATE_MIGRATOR)
-        .await
-        .expect_err("unrelated checksum mismatch should remain an error");
-    let stored_checksum =
-        sqlx::query_scalar::<_, Vec<u8>>("SELECT checksum FROM _sqlx_migrations WHERE version = 1")
-            .fetch_one(&pool)
-            .await
-            .expect("stored checksum should remain readable");
-    let applied_versions = sqlx::query_scalar::<_, i64>(
-        "SELECT version FROM _sqlx_migrations WHERE success = 1 ORDER BY version",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("applied versions should load");
-    assert_eq!(
-        error.to_string(),
-        "migration 1 was previously applied but has been modified"
-    );
-    assert_eq!(stored_checksum, invalid_checksum);
-    assert_eq!(applied_versions, vec![1]);
-
+        .unwrap_err();
+    assert!(matches!(
+        error.root_cause().downcast_ref::<MigrateError>(),
+        Some(MigrateError::Dirty(2))
+    ));
     pool.close().await;
+    Ok(())
 }
 
 #[tokio::test]

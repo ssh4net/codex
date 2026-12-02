@@ -71,7 +71,30 @@ impl App {
     ) {
         match event {
             AppServerEvent::CloudInventoryChanged(lifecycle) => {
-                self.invalidate_cloud_inventory(app_server_client, lifecycle.as_deref())
+                self.invalidate_cloud_inventory(app_server_client, lifecycle.as_deref());
+                if let Some(ServerNotification::ThreadStatusChanged(status)) = lifecycle.as_deref()
+                    && let Ok(id) = ThreadId::from_string(&status.thread_id)
+                    && self.chat_widget.thread_id() == Some(id)
+                    && self.current_displayed_thread_id() == Some(id)
+                    && self.thread_event_channels.get(&id).is_some_and(|c| {
+                        c.recovered_cloud_history
+                            && c.backend_id
+                                .or_else(|| self.backend_registry.owner(id))
+                                .is_none_or(|owner| owner == app_server_client.backend_id())
+                    })
+                {
+                    if self.chat_widget.thread_stream_disconnected
+                        && matches!(status.status, ThreadStatus::Active { .. })
+                    {
+                        self.drain_outgoing_thread_events(/*reattached*/ None).await;
+                        self.chat_widget.awaiting_cloud_turn = true;
+                    } else if matches!(status.status, ThreadStatus::Idle)
+                        && std::mem::take(&mut self.chat_widget.awaiting_cloud_turn)
+                    {
+                        self.drain_outgoing_thread_events(/*reattached*/ None).await;
+                        self.chat_widget.maybe_send_next_queued_input();
+                    }
+                }
             }
             AppServerEvent::Lagged { skipped } => {
                 tracing::warn!(
@@ -140,19 +163,27 @@ impl App {
                     && self.current_displayed_thread_id() == Some(id)
                     && self.chat_widget.thread_id() == Some(id)
                     && self.chat_widget.thread_stream_disconnected
+                    && self.reconnect.cloud_resume.is_none()
                     && let Some(channel) = self.thread_event_channels.get_mut(&id)
                     && channel
                         .backend_id
                         .is_none_or(|owner| owner == app_server_client.backend_id())
                 {
-                    channel.history_may_be_incomplete = true;
+                    if !channel.recovered_cloud_history
+                        && self.chat_widget.needs_question_answer_history()
+                    {
+                        return;
+                    }
+                    channel.history_may_be_incomplete = !channel.recovered_cloud_history;
+                    self.drain_outgoing_thread_events(/*reattached*/ None).await;
+                    self.chat_widget.review_recovered_question_answers();
                     self.chat_widget.thread_stream_disconnected = false;
                     if self.active_turn_id_for_thread(id).await.is_none() {
                         self.chat_widget.maybe_send_next_queued_input();
                     }
                 }
             }
-            AppServerEvent::ThreadStreamDisconnected(error) => {
+            AppServerEvent::ThreadStreamDisconnected(mut error) => {
                 if let Ok(id) = ThreadId::from_string(&error.thread_id)
                     && self.current_displayed_thread_id() == Some(id)
                     && self.chat_widget.thread_id() == Some(id)
@@ -161,15 +192,23 @@ impl App {
                             .backend_id
                             .is_none_or(|owner| owner == app_server_client.backend_id())
                     })
-                    && let AppServerRequestHandle::Cloud(handle) =
-                        app_server_client.request_handle()
+                    && let AppServerRequestHandle::Cloud(_) = app_server_client.request_handle()
                 {
                     self.chat_widget.thread_stream_disconnected = true;
-                    if !self.chat_widget.is_user_turn_pending_or_running()
-                        && handle.reconnect_idle_thread(&error.thread_id)
-                    {
+                    self.drain_outgoing_thread_events(/*reattached*/ None).await;
+                    if error.will_retry && !self.chat_widget.is_user_turn_pending_or_running() {
+                        self.start_cloud_resume(app_server_client);
                         return;
                     }
+                }
+                // Active and startup streams continue through the ordered notification path.
+                if error.will_retry
+                    && matches!(
+                        app_server_client.request_handle(),
+                        AppServerRequestHandle::Cloud(_)
+                    )
+                {
+                    error.will_retry = false;
                 }
                 self.handle_server_notification_event(
                     app_server_client,
@@ -365,8 +404,12 @@ impl App {
         }
         match &notification {
             ServerNotification::ServerRequestResolved(notification) => {
-                if let Some((_, task)) = self.dynamic_tool_tasks.remove(&notification.request_id) {
-                    task.abort();
+                if let Some(task) = self.dynamic_tool_tasks.remove(&(
+                    app_server_client.backend_id(),
+                    notification.request_id.clone(),
+                )) && let Some(job) = task.task
+                {
+                    job.abort();
                 }
                 let notification_thread_id =
                     codex_protocol::ThreadId::from_string(&notification.thread_id).ok();
@@ -454,10 +497,6 @@ impl App {
                 self.rate_limit_hard_stop_generation =
                     self.rate_limit_hard_stop_generation.wrapping_add(1);
                 self.rate_limit_refresh_state.invalidate_recovery();
-                // Deferred terminal writes must never carry the previous account's billing into
-                // the newly authenticated identity, even when both accounts share one thread.
-                self.last_thread_usage_status_cell = None;
-                self.pending_thread_usage_history_refresh = false;
                 let has_codex_backend_auth = matches!(
                     notification.auth_mode,
                     Some(
@@ -705,7 +744,9 @@ impl App {
         if let ServerRequest::DynamicToolCall { request_id, params } = &request {
             let tui_tool = params.namespace.as_deref() == Some(crate::dynamic_tools::NAMESPACE);
             // Another client may own this request on a shared server.
-            if self.dynamic_tool_tasks.contains_key(request_id)
+            let backend_id = app_server_client.backend_id();
+            let key = (backend_id, request_id.clone());
+            if self.dynamic_tool_tasks.contains_key(&key)
                 || (!tui_tool && !app_server_client.uses_embedded_app_server())
             {
                 return;
@@ -717,6 +758,7 @@ impl App {
                     app_server_client.thread_tool_transport(),
                     crate::dynamic_tools_mcp::ThreadToolTransport::Mcp(_)
                 );
+            let completion_tx = self.saved_openings.tx.clone();
             let archiving =
                 thread_id.is_some_and(|id| self.agents_overview.pending_archives.contains_key(&id));
             if !tui_tool
@@ -732,16 +774,27 @@ impl App {
                 } else {
                     "TUI dynamic tools require an active task in the TUI namespace"
                 });
-                self.app_event_tx.send(AppEvent::DynamicToolCallCompleted {
+                let generation = uuid::Uuid::new_v4();
+                self.dynamic_tool_tasks.insert(
+                    key,
+                    super::dynamic_tool_tasks::DynamicToolTask {
+                        source: params.thread_id.clone(),
+                        generation,
+                        reply: buffered_request.reply,
+                        task: None,
+                    },
+                );
+                completion_tx.send(AppEvent::DynamicToolCallCompleted {
+                    backend_id,
+                    generation,
                     request_id: request_id.clone(),
                     response,
-                    reply: Some(buffered_request.reply),
                 });
                 return;
             }
-
+            let app_event_tx = self.backend_completion_sender(backend_id);
+            let generation = uuid::Uuid::new_v4();
             let request_handle = app_server_client.request_handle();
-            let app_event_tx = self.app_event_tx.clone();
             let status_updates = self.dynamic_tool_status_updates.subscribe();
             let request_id = request_id.clone();
             let task_request_id = request_id.clone();
@@ -754,9 +807,12 @@ impl App {
                     .and_then(|thread_id| ThreadId::from_string(thread_id).ok())
                     .is_none_or(|thread_id| app_server_client.task_tools_available(thread_id));
             let params = params.clone();
-            let reply = buffered_request.reply;
             let mut thread_start_params =
                 crate::app_server_session::thread_start_params_from_config(
+                    crate::app_server_session::LaunchOverrides::for_session(
+                        &self.config,
+                        app_server_client.thread_params_mode(),
+                    ),
                     &self.config,
                     app_server_client.thread_params_mode(),
                     app_server_client.remote_cwd_override(),
@@ -788,16 +844,28 @@ impl App {
                         result.get("threadId").and_then(serde_json::Value::as_str)
                     && let Ok(thread_id) = ThreadId::from_string(thread_id)
                 {
-                    app_event_tx.send(AppEvent::TaskToolsAvailable { thread_id });
+                    let event = AppEvent::TaskToolsAvailable {
+                        backend_id,
+                        thread_id,
+                    };
+                    app_event_tx.send(event);
                 }
-                app_event_tx.send(AppEvent::DynamicToolCallCompleted {
+                completion_tx.send(AppEvent::DynamicToolCallCompleted {
+                    backend_id,
+                    generation,
                     request_id,
                     response,
-                    reply: Some(reply),
                 });
             });
-            self.dynamic_tool_tasks
-                .insert(task_request_id, (source_thread_id, task));
+            self.dynamic_tool_tasks.insert(
+                (backend_id, task_request_id),
+                super::dynamic_tool_tasks::DynamicToolTask {
+                    source: source_thread_id,
+                    generation,
+                    reply: buffered_request.reply,
+                    task: Some(task),
+                },
+            );
             return;
         }
 

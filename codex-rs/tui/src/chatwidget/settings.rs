@@ -277,14 +277,8 @@ impl ChatWidget {
         self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
         self.bottom_pane
             .dismiss_view_by_id(RATE_LIMIT_SWITCH_PROMPT_VIEW_ID);
-        let had_refreshing_status_outputs = !self.refreshing_status_outputs.is_empty();
-        let now = Local::now();
-        for (_, handle) in self.refreshing_status_outputs.drain(..) {
-            handle.finish_rate_limit_refresh(&[], /*quota_plan*/ None, now);
-        }
-        if had_refreshing_status_outputs {
-            self.request_redraw();
-        }
+        self.dismiss_status_view();
+        self.pending_status_quota.clear();
         self.status_line_workspace_headline = None;
         self.status_line_workspace_headline_pending_request_id = None;
         self.status_line_workspace_headline_last_requested_at = None;
@@ -560,6 +554,16 @@ impl ChatWidget {
                 return;
             }
         };
+        // Transcript replay follows restoration of the latest cached session.
+        if replay_kind.is_none() {
+            self.confirmed_permissions =
+                Some(crate::session_state::ConfirmedPermissions::from_update(
+                    &settings,
+                    &permission_profile,
+                    &cwd,
+                    self.confirmed_permissions.as_deref(),
+                ));
+        }
         let cwd_changed = self.current_cwd != cwd;
         self.status_line_project_root_name_cache = None;
         if let Ok(local) = cwd.to_abs_path()

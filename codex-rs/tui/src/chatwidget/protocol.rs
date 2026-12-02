@@ -120,6 +120,7 @@ impl ChatWidget {
                 }
             }
             ServerNotification::TurnStarted(notification) => {
+                self.awaiting_cloud_turn &= replay_kind.is_some();
                 self.turn_lifecycle.has_turn_history = true;
                 if self
                     .bottom_pane
@@ -156,6 +157,7 @@ impl ChatWidget {
                 }
             }
             ServerNotification::TurnCompleted(notification) => {
+                self.awaiting_cloud_turn &= replay_kind.is_some();
                 self.restore_realtime_transcripts_before_turn(&notification.turn.id);
                 self.handle_turn_completed_notification(notification, replay_kind);
             }
@@ -437,6 +439,7 @@ impl ChatWidget {
             | ServerNotification::CommandExecOutputDelta(_)
             | ServerNotification::ProcessOutputDelta(_)
             | ServerNotification::ProcessExited(_)
+            | ServerNotification::ThreadSampleTextDelta(_)
             | ServerNotification::McpServerEventStream(_)
             | ServerNotification::FileChangePatchUpdated(_)
             | ServerNotification::McpToolCallProgress(_)

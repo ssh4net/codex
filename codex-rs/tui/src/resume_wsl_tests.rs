@@ -49,6 +49,8 @@ async fn picker_cwd_restores_wsl_spelling_before_resume_or_fork() -> color_eyre:
             })
             .build()
             .await?;
+        let local_settings =
+            LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
 
         for action in [CwdPromptAction::Resume, CwdPromptAction::Fork] {
             let backend_id = crate::backend_id::BackendId::new();
@@ -67,7 +69,8 @@ async fn picker_cwd_restores_wsl_spelling_before_resume_or_fork() -> color_eyre:
             let outcome = resolve_startup_resume_or_fork_cwd(
                 backend_id,
                 &mut tui,
-                &config,
+                config.cwd.as_path(),
+                &local_settings,
                 /*app_server*/ None,
                 &selection,
                 explicit_cwd,

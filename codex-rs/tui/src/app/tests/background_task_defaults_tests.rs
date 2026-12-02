@@ -404,13 +404,13 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
                 } else {
                     serde_json::json!(cwd)
                 },
-                &serde_json::json!(expected_model),
+                &serde_json::json!((mode == "local-cli-model").then_some(&expected_model)),
                 &if mode == "local-cli-provider" || (mode == "local" && explicit_cwd) {
                     serde_json::json!("openai")
                 } else {
                     serde_json::Value::Null
                 },
-                &serde_json::json!("high"),
+                &serde_json::Value::Null,
                 &serde_json::json!(if explicit_cwd { "flex" } else { "priority" }),
             ),
             "{mode} {expected_cwd}"
@@ -522,8 +522,8 @@ async fn command_center_new_preserves_explicit_choices_and_managed_defaults() ->
                 &starts[0]["config"]["model_reasoning_effort"]
             ),
             (
-                &serde_json::json!(expected_model),
-                &serde_json::json!(expected_effort)
+                &serde_json::json!((expected_model != "server-model").then_some(expected_model)),
+                &serde_json::json!((expected_effort != "high").then_some(expected_effort))
             ),
             "{choice}"
         );
@@ -740,14 +740,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         display_label: "server-only".into(),
     };
     let started = server
-        .start_thread_with_session_start_source(
-            &app.local_settings,
-            &app.config,
-            /*session_start_source*/ None,
-            /*remote_cwd_override*/ None,
-            Some(&selection),
-            /*host_project_cwd*/ None,
-        )
+        .start_thread_in_directory(&app.local_settings, &app.config, Some(&selection), &[])
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;

@@ -77,6 +77,7 @@ pub(crate) struct Session {
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
+    pub(super) command_approval_publications: TaskTracker,
     /// Finish saving review evidence even if the turn that recorded it is interrupted.
     pub(super) preserve_review_writes: bool,
     pub(crate) installation_id: String,
@@ -111,7 +112,7 @@ pub(crate) struct Session {
     pub(crate) mcp_tool_approval_metadata: std::sync::Mutex<McpToolApprovalMetadataMap>,
     pub(super) mcp_elicitation_reviewer_handle: OnceLock<codex_mcp::ElicitationReviewerHandle>,
     pub(super) mcp_elicitation_lifecycle_handle: OnceLock<codex_mcp::ElicitationLifecycle>,
-    pub(super) mcp_prewarm_tx: async_channel::Sender<()>,
+    pub(super) mcp_prewarm_tx: async_channel::Sender<Option<W3cTraceContext>>,
     pub(super) mcp_prewarm_shutdown: CancellationToken,
     pub(super) mcp_prewarm_task: std::sync::Mutex<Option<JoinHandle<()>>>,
     pub(crate) conversation: Arc<RealtimeConversationManager>,
@@ -834,6 +835,7 @@ impl Session {
         analytics_events_client: Option<AnalyticsEventsClient>,
         image_store: Arc<dyn AttachmentStore>,
         thread_store: Arc<dyn ThreadStore>,
+        create_preparation: Option<ThreadStoreCreatePreparation>,
         resume_preparation: Option<ThreadStoreResumePreparation>,
         parent_rollout_thread_trace: ThreadTraceContext,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
@@ -1141,6 +1143,22 @@ impl Session {
                             anyhow::anyhow!("new thread missing its initial window")
                         })?;
                         let auth = persistence_auth.await;
+                        let (history_base, last_inherited_turn_id, inherited_history_visibility) =
+                            match &fork_persistence {
+                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
+                                    (None, None, InheritedHistoryVisibility::Full)
+                                }
+                                ForkPersistence::Referenced {
+                                    history_base,
+                                    last_inherited_turn_id,
+                                    inherited_history_visibility,
+                                    ..
+                                } => (
+                                    *history_base,
+                                    last_inherited_turn_id.clone(),
+                                    *inherited_history_visibility,
+                                ),
+                            };
                         let params = CreateThreadParams {
                             attached_thread,
                             creator_user_id: auth.as_ref().and_then(CodexAuth::get_chatgpt_user_id),
@@ -1161,19 +1179,9 @@ impl Session {
                             selected_capability_roots: selected_capability_roots.clone(),
                             multi_agent_version: initial_multi_agent_version,
                             history_mode: session_configuration.history_mode,
-                            history_base: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => None,
-                                ForkPersistence::Referenced { history_base, .. } => *history_base,
-                            },
-                            inherited_history_visibility: match &fork_persistence {
-                                ForkPersistence::Copied | ForkPersistence::CopiedDeferred => {
-                                    InheritedHistoryVisibility::Full
-                                }
-                                ForkPersistence::Referenced {
-                                    inherited_history_visibility,
-                                    ..
-                                } => *inherited_history_visibility,
-                            },
+                            history_base,
+                            last_inherited_turn_id,
+                            inherited_history_visibility,
                             subagent_history_start_ordinal: None,
                             initial_window_id: ids.initial_window_id.clone(),
                             runtime_workspace_roots: Some(config.workspace_roots.clone()),
@@ -1190,13 +1198,30 @@ impl Session {
                                 Arc::clone(&thread_store),
                                 params,
                                 items,
+                                create_preparation,
                                 guard,
                             )
                             .await?
                         } else {
-                            guard
-                                .acquire(LiveThread::create(Arc::clone(&thread_store), params))
-                                .await?
+                            match create_preparation {
+                                Some(preparation) => {
+                                    guard
+                                        .acquire(LiveThread::create_with_preparation(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                            preparation,
+                                        ))
+                                        .await?
+                                }
+                                None => {
+                                    guard
+                                        .acquire(LiveThread::create(
+                                            Arc::clone(&thread_store),
+                                            params,
+                                        ))
+                                        .await?
+                                }
+                            }
                         }
                     }
                     InitialHistory::Resumed(resumed_history) => {
@@ -2048,6 +2073,7 @@ impl Session {
                 context_ids,
                 agent_runtime,
                 outcome_reporting,
+                command_approval_publications: TaskTracker::new(),
                 preserve_review_writes: services
                     .thread_extension_data
                     .get::<PreserveReviewWrites>()

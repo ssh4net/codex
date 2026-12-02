@@ -6,6 +6,7 @@ use crate::activation_key_guard::ActivationKeySuppression;
 use crate::bottom_pane::BottomPaneView;
 use crate::clipboard_copy::CopyStatus;
 use crate::clipboard_copy::worker::CopyResult;
+use crate::clipboard_paste::PasteImageError;
 
 /// An input action the app must finish before processing the next key.
 #[derive(Debug)]
@@ -119,8 +120,15 @@ impl ChatWidget {
     /// Held keys belong to the terminal input stream across conversation switches.
     pub(crate) fn inherit_view_transition_key_guard(&mut self, previous: &mut Self) {
         if let Some(guard) = previous.bottom_pane.view_transition_key_guard.take() {
-            self.bottom_pane.view_transition_key_guard = Some(guard);
+            self.set_view_transition_key_guard(guard);
         }
+    }
+
+    pub(crate) fn set_view_transition_key_guard(
+        &mut self,
+        guard: crate::activation_key_guard::ActivationKeyGuard,
+    ) {
+        self.bottom_pane.view_transition_key_guard = Some(guard);
     }
 
     pub(crate) fn protect_modal_from_held_activation_key(&mut self, now: Instant) {
@@ -436,18 +444,39 @@ impl ChatWidget {
         KeyEventAction::None
     }
 
+    pub(super) fn can_attach_clipboard_image(&mut self, context: ClipboardPasteContext) -> bool {
+        if context == ClipboardPasteContext::DraftHandoff || self.current_model_supports_images() {
+            return true;
+        }
+        self.add_to_history(history_cell::new_warning_event(
+            self.image_inputs_not_supported_message(),
+        ));
+        self.request_redraw();
+        false
+    }
+
     /// Attach a local image, deferring model validation while the draft awaits its destination.
     ///
     /// Ordinary paste still checks the active model. Handoff only retains the attachment locally;
     /// submission validates the destination model and backend before admission.
-    pub(crate) fn attach_image(&mut self, path: PathBuf, context: ClipboardPasteContext) {
-        if context == ClipboardPasteContext::Composer && !self.current_model_supports_images() {
-            self.add_to_history(history_cell::new_warning_event(
-                self.image_inputs_not_supported_message(),
-            ));
-            self.request_redraw();
-            return;
+    pub(super) fn attach_clipboard_image(
+        &mut self,
+        png: &[u8],
+        context: ClipboardPasteContext,
+    ) -> Result<(), PasteImageError> {
+        if !self.can_attach_clipboard_image(context) {
+            return Ok(());
         }
+        let path = self
+            .app_event_tx
+            .pasted_images
+            .copy(png, ".png")
+            .map_err(|err| PasteImageError::IoError(err.to_string()))?;
+        self.attach_image(path, context);
+        Ok(())
+    }
+
+    pub(crate) fn attach_image(&mut self, path: PathBuf, context: ClipboardPasteContext) {
         tracing::info!("attach_image path={path:?}");
         if context == ClipboardPasteContext::DraftHandoff && !self.has_active_view() {
             self.bottom_pane.settle_before_handoff_image();
@@ -582,14 +611,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn show_copy_result(&mut self, label: &str, result: CopyResult) {
-        if let Ok(CopyStatus::Pending(id)) = result {
-            self.pending_clipboard = Some(PendingCopy::Message(id, label.into()));
-        }
-        match result {
-            Ok(status) => self.add_info_message(status.message(label), /*hint*/ None),
-            Err(error) => self.add_error_message(format!("Copy failed: {error}")),
-        }
-        self.request_redraw();
+        self.report_copy_result(label, &result, /*feedback*/ None);
     }
 
     #[cfg(test)]
@@ -680,6 +702,10 @@ impl ChatWidget {
 
     pub(crate) fn is_in_paste_burst(&self) -> bool {
         self.bottom_pane.is_in_paste_burst()
+    }
+
+    pub(crate) fn flush_pending_composer_input(&mut self) {
+        self.bottom_pane.flush_pending_composer_input();
     }
 
     // Returns true if caller should skip rendering this frame (a future frame is scheduled).

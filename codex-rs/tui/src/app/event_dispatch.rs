@@ -104,6 +104,12 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         if self.reconnect.offline
+            && self.app_server_backend_id == Some(app_server.backend_id())
+            && matches!(&event, AppEvent::DynamicToolThreadStarted { .. } | AppEvent::TaskToolsAvailable { .. })
+        {
+            return Ok(AppRunControl::Continue);
+        }
+        if self.reconnect.offline
             && !matches!(
                 &event,
                 AppEvent::OpenDaemonMenu
@@ -166,12 +172,21 @@ impl App {
                     | AppEvent::ArchiveFinished { .. }
                     | AppEvent::OpenAgentsOverview
                     | AppEvent::ShowMoreAgentsOverview
+                    | AppEvent::AgentsOverviewGroupsUpdated
                     | AppEvent::AgentsOverviewThreadsLoaded { .. }
                     | AppEvent::AgentsOverviewUsageLoaded { .. }
                     | AppEvent::AppendMessageHistoryEntry { .. }
                     | AppEvent::BeginInitialHistoryReplayBuffer
                     | AppEvent::BeginThreadSwitchHistoryReplayBuffer
                     | AppEvent::EndInitialHistoryReplayBuffer
+                    | AppEvent::UserVerificationFinished { .. }
+                    | AppEvent::DynamicToolCallCompleted { .. }
+                    | AppEvent::DynamicToolThreadStarted { .. }
+                    | AppEvent::TaskToolsAvailable { .. }
+                    | AppEvent::ThreadTitleStarted { .. }
+                    | AppEvent::GeneratedThreadTitle { .. }
+                    | AppEvent::RecapStarted { .. }
+                    | AppEvent::RecapGenerated { .. }
                     | AppEvent::FatalExitRequest(_)
             )
         {
@@ -279,6 +294,7 @@ impl App {
             event => (event, None),
         };
         match event {
+            AppEvent::BackendCompletion { .. } => {}
             AppEvent::OpenDaemonMenu => {
                 let policy_error = if self.daemon_cli_executable.is_some()
                     && !matches!(self.app_server_target, AppServerTarget::Remote { .. } | AppServerTarget::Cloud)
@@ -316,12 +332,16 @@ impl App {
                 self.pending_update_action = Some(UpdateAction::Daemon(source));
                 return Ok(self.handle_exit_mode(app_server, ExitMode::Immediate).await);
             }
-            AppEvent::UserVerificationApproved { thread_id, server_name, request_id } => {
-                Box::pin(self.start_user_verification(app_server, thread_id, server_name, request_id)).await?;
+            AppEvent::UserVerificationApproved { prompt_cancelled, thread_id, server_name, request_id } => {
+                if !prompt_cancelled.is_cancelled() {
+                    Box::pin(self.start_user_verification(app_server, thread_id, server_name, request_id, prompt_cancelled)).await?;
+                }
             }
-            AppEvent::UserVerificationFinished { thread_id, server_name, request_id, attempt_id, result } => {
+            AppEvent::UserVerificationFinished { prompt_cancelled, backend_id: _, thread_id, server_name, request_id, attempt_id, result } => {
                 // Keep this RPC future out of the event loop's stack frame.
-                Box::pin(self.finish_user_verification(app_server, thread_id, server_name, request_id, attempt_id, result)).await?;
+                if !prompt_cancelled.is_cancelled() {
+                    Box::pin(self.finish_user_verification(app_server, thread_id, server_name, request_id, attempt_id, result)).await?;
+                }
             }
             AppEvent::ReviewMisalignment(review) => {
                 self.open_misalignment_review(tui, review);
@@ -499,18 +519,29 @@ impl App {
                     }
                 }
             }
-            AppEvent::StartupThreadStarted { result, .. } => {
-                self.handle_startup_thread_started(app_server, result)
-                    .await?;
+            AppEvent::StartupThreadStarted { result, cloud_environment, .. } => {
+                let thread_id = result.as_ref().ok().map(|started| started.session.thread_id);
+                self.handle_startup_thread_started(app_server, result).await?;
+                if let Some(thread_id) = thread_id
+                    && self.current_displayed_thread_id() == Some(thread_id)
+                    && let Some(environment) = cloud_environment
+                {
+                    self.agents_overview.draft_cloud_environments.insert(thread_id, (app_server.backend_id(), environment));
+                }
             }
             AppEvent::DynamicToolThreadStarted {
-                thread,
+                backend_id, thread,
                 task_tools_available,
                 registered,
             } => {
                 let Ok(thread_id) = ThreadId::from_string(&thread.id) else {
                     return Ok(AppRunControl::Continue);
                 };
+                if backend_id.is_some_and(|owner| {
+                    owner != app_server.backend_id() || self.backend_registry.request_handle(owner).is_none()
+                }) || !self.backend_registry.observe(app_server.backend_id(), thread_id) {
+                    return Ok(AppRunControl::Continue);
+                }
                 self.agents_overview
                     .dispatched_requests
                     .entry(thread_id)
@@ -530,25 +561,12 @@ impl App {
                 self.repaint_agents_overview();
                 let _ = registered.send(());
             }
-            AppEvent::DynamicToolCallCompleted {
-                request_id,
-                response,
-                reply,
-            } => {
-                self.dynamic_tool_tasks.remove(&request_id);
-                match serde_json::to_value(response) {
-                    Ok(result) => {
-                        let result = match reply {
-                            Some(reply) => reply.resolve(result).await,
-                            None => app_server.resolve_server_request(request_id.clone(), result).await,
-                        };
-                        if let Err(error) = result {
-                            tracing::warn!(?request_id, %error, "failed to resolve dynamic tool call");
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(?request_id, %error, "failed to serialize dynamic tool response");
-                    }
+            AppEvent::DynamicToolCallCompleted { backend_id, generation, request_id, response } => {
+                let key = (backend_id, request_id);
+                if self.dynamic_tool_tasks.get(&key).is_some_and(|task| task.generation == generation)
+                    && let Some(task) = self.dynamic_tool_tasks.remove(&key)
+                {
+                    self.queue_tool_reply(task, response);
                 }
             }
             AppEvent::OpenStatuslinePicker(key) => {
@@ -587,10 +605,12 @@ impl App {
             }
             AppEvent::StatuslinePicker { scan, updates } => self.finish_statusline_discovery(scan, updates, app_server),
             AppEvent::StatuslineRead(event) => {
-                self.chat_widget.handle_statusline_read(event, app_server, &self.statusline_metrics, &self.config);
+                self.chat_widget.handle_statusline_read(event, app_server, &self.statusline_metrics, &self.config).await;
             }
-            AppEvent::TaskToolsAvailable { thread_id } => {
-                app_server.remember_task_tool_thread(thread_id);
+            AppEvent::TaskToolsAvailable { backend_id, thread_id } => {
+                if backend_id == app_server.backend_id() {
+                    app_server.remember_task_tool_thread(thread_id);
+                }
             }
             AppEvent::RequestOlderScrollbackHistory { thread_id } => {
                 if self.chat_widget.thread_id() == Some(thread_id)
@@ -646,8 +666,11 @@ impl App {
                 let result = tui.copy_transcript_selection(&text, crate::clipboard_copy::CopyFormat::PlainText);
                 self.chat_widget.show_selection_copy_result(result);
             }
-            AppEvent::OpenTranscriptExportFilePrompt => {
-                self.chat_widget.show_transcript_export_file_prompt();
+            AppEvent::OpenTranscriptExportFilePrompt { alternative_to } => {
+                match alternative_to {
+                    Some(path) => self.chat_widget.show_transcript_checkpoint_prompt(&path),
+                    None => self.chat_widget.show_transcript_export_file_prompt(),
+                }
             }
             AppEvent::ExportTranscript { destination } => {
                 if let Err(error) = self.export_transcript(tui, app_server, destination).await {
@@ -670,9 +693,9 @@ impl App {
                 }
                 tui.frame_requester().schedule_frame();
             }
-            AppEvent::CopySelection { text, label, format } => {
+            AppEvent::CopySelection { text, label, format, feedback } => {
                 let result = tui.clipboard.copy(text, format, tui.frame_requester());
-                self.chat_widget.show_copy_result(&label, result);
+                self.chat_widget.report_copy_result(&label, &result, feedback);
             }
             AppEvent::ClearUi { name } => {
                 if self.reject_pending_permission_root_switch() {
@@ -791,14 +814,22 @@ impl App {
             AppEvent::ArchiveCurrentThread => {
                 return self.archive_current_thread(tui, app_server).await;
             }
+            AppEvent::RequestSideArchive(target) => {
+                sidebar_close::confirm_archive(self, target).await;
+            }
+            AppEvent::ArchiveSideThread(target) => {
+                if self.current_displayed_thread_id() == Some(target) {
+                    crate::boxed_future!(sidebar_close::execute(self, tui, app_server, target, sidebar_close::Action::Archive)).await?;
+                }
+            }
             AppEvent::ArchiveFinished { backend_id, thread_id, result } => {
                 if self.agents_overview.pending_archives.remove(&thread_id).is_some() {
                     match result {
                         Ok(()) => {
                             // The server already closed the archived task and canceled its requests.
                             let source = thread_id.to_string();
-                            for (_, (_, task)) in self.dynamic_tool_tasks.extract_if(|_, (thread, _)| *thread == source) {
-                                task.abort();
+                            for (_, task) in self.dynamic_tool_tasks.extract_if(|(backend, _), task| *backend == backend_id && task.source == source) {
+                                if let Some(job) = task.task { job.abort(); }
                             }
                             self.discard_thread_local_state(thread_id).await;
                             if backend_id == app_server.backend_id() {
@@ -860,6 +891,7 @@ impl App {
                     fork_config.daybreak_enabled = self.chat_widget.daybreak_enabled;
                     fork_config.model_provider_id.clone_from(&self.chat_widget.config_ref().model_provider_id);
                     fork_config.model = Some(self.chat_widget.current_model().to_string());
+                    fork_config.service_tier = self.chat_widget.configured_service_tier();
                     fork_config.model_reasoning_effort =
                         self.chat_widget.current_reasoning_effort();
                     let selected_profile = self.selected_server_profile(thread_id);
@@ -1112,9 +1144,6 @@ impl App {
                     self.transcript_view = Default::default();
                     self.scrollback_has_older_history = app_server.has_older_history(thread_id);
                     self.deferred_history_lines.clear();
-                    self.last_rendered_history_tail = None;
-                    self.last_thread_usage_status_cell = None;
-                    self.pending_thread_usage_history_refresh = false;
                     self.backtrack_render_pending = !tui.is_owned_screen();
                     // Input was blocked through the transcript reset. A queued Enter must
                     // not submit the prompt we just restored for editing.
@@ -1287,7 +1316,7 @@ impl App {
                 self.chat_widget.note_stream_consolidation_completed();
                 self.insert_pending_usage_output_after_stream_shutdown(tui);
             }
-            AppEvent::CorrectFlushedAgentMessage { item, cell } => {
+            AppEvent::CorrectFlushedAgentMessage { item, cell, preserve_scrollback } => {
                 let belongs_to_item = |cell: &Arc<dyn HistoryCell>| {
                     cell.as_any().downcast_ref::<history_cell::AgentMarkdownCell>().is_some_and(|cell| cell.interrupted_item.as_ref() == Some(&item))
                         || cell.as_any().downcast_ref::<history_cell::PendingAgentMessageCell>().is_some_and(|cell| cell.0 == item)
@@ -1304,10 +1333,28 @@ impl App {
                             overlay.replace_cells(self.transcript_cells.clone());
                         }
                     }
+                    // Replaying native scrollback would erase shell output from before Codex started.
+                    let passive = preserve_scrollback && !tui.is_owned_screen();
                     if hidden {
-                        self.finish_required_stream_reflow(tui)?;
+                        if !passive {
+                            self.finish_required_stream_reflow(tui)?;
+                        }
                     } else {
-                        self.replace_agent_message(tui, index..index + 1, /*fragments*/ 1, cell, crate::app_event::ConsolidationScrollbackReflow::Required)?;
+                        use crate::app_event::ConsolidationScrollbackReflow;
+                        let old = &self.transcript_cells[index];
+                        if passive && !self.native_history.contains(old) {
+                            let width = self.chat_widget.history_wrap_width(tui.terminal.last_known_screen_size.width);
+                            let mode = self.chat_widget.history_render_mode();
+                            let before = old.scrollback_lines(width, mode);
+                            let after = cell.scrollback_lines(width, mode);
+                            if let Some(tail) = after.strip_prefix(before.as_slice()) {
+                                self.insert_rendered_history_lines(tui, tail.to_vec());
+                            } else {
+                                self.insert_history_cell_lines(tui, &cell, width);
+                            }
+                        }
+                        let reflow = if passive { ConsolidationScrollbackReflow::IfResizeReflowRan } else { ConsolidationScrollbackReflow::Required };
+                        self.replace_agent_message(tui, index..index + 1, /*fragments*/ 1, cell, reflow)?;
                     }
                     let previous = self.transcript_cells.iter().rev().find(|cell| {
                         (cell.as_any().is::<history_cell::AgentMarkdownCell>() && !cell.raw_lines().is_empty())
@@ -1732,12 +1779,18 @@ impl App {
                 self.enqueue_thread_history_entry_response(thread_id, event)
                     .await?;
             }
+            AppEvent::OpenDiff { thread_id, cwd } => {
+                if thread_id == self.chat_widget.thread_id() && &cwd == self.chat_widget.session_cwd() {
+                    Box::pin(self.open_diff(tui, app_server, thread_id, cwd)).await?;
+                }
+            }
+            AppEvent::SidebarDiffLoaded { request, text } => {
+                self.finish_sidebar_diff(tui, app_server.backend_id(), request, text).await;
+            }
             AppEvent::DiffResult { thread_id, cwd, text } => {
                 if thread_id != self.chat_widget.thread_id() || &cwd != self.chat_widget.session_cwd() {
                     return Ok(AppRunControl::Continue);
                 }
-                // Clear the in-progress state in the bottom pane
-                self.chat_widget.on_diff_complete();
                 // Enter alternate screen using TUI helper and build pager lines
                 let _ = tui.enter_alt_screen();
                 let pager_lines: Vec<ratatui::text::Line<'static>> = if text.trim().is_empty() {
@@ -2381,9 +2434,7 @@ impl App {
                             tui.frame_requester().schedule_frame();
                         }
                         RateLimitRefreshOrigin::StatusCommand { request_id } => {
-                            if self.chat_widget.finish_status_rate_limit_refresh(request_id, snapshots) {
-                                self.refresh_status_history(tui)?;
-                            }
+                            self.chat_widget.finish_status_rate_limit_refresh(request_id, snapshots);
                         }
                         RateLimitRefreshOrigin::UsageMenu { request_id } => {
                             self.chat_widget.finish_usage_menu_rate_limit_refresh(
@@ -2433,9 +2484,7 @@ impl App {
                             );
                         }
                         RateLimitRefreshOrigin::StatusCommand { request_id } => {
-                            if self.chat_widget.finish_status_rate_limit_refresh(request_id, Vec::new()) {
-                                self.refresh_status_history(tui)?;
-                            }
+                            self.chat_widget.finish_status_rate_limit_refresh(request_id, Vec::new());
                         }
                         RateLimitRefreshOrigin::UsageMenu { request_id } => {
                             self.chat_widget.finish_usage_menu_rate_limit_refresh(
@@ -2553,7 +2602,7 @@ impl App {
                 request_id,
                 result,
             } => {
-                self.finish_thread_usage_refresh(tui, thread_id, request_id, result)?;
+                self.chat_widget.finish_thread_usage_refresh(thread_id, request_id, result);
             }
             AppEvent::AgentsOverviewUsageLoaded { thread_id, request_id, result } => {
                 self.finish_agents_overview_usage(thread_id, request_id, result);
@@ -3540,6 +3589,7 @@ impl App {
             AppEvent::NewAgentsOverviewSession { cwd, .. } => {
                 return Box::pin(self.new_agents_overview_session(tui, app_server, cwd)).await;
             }
+            AppEvent::AgentsOverviewGroupsUpdated => self.repaint_agents_overview(),
             AppEvent::AgentsOverviewThreadsLoaded { request_id, result } => {
                 self.apply_agents_overview_thread_refresh(app_server, request_id, result);
             }
@@ -3668,6 +3718,8 @@ impl App {
                     .await;
             }
             AppEvent::ThreadTitleStarted {
+                backend_id: _,
+                origin,
                 cancellation,
                 thread_id,
                 destination,
@@ -3679,6 +3731,7 @@ impl App {
             } => {
                 self.on_thread_title_started(
                     app_server,
+                    origin.0,
                     thread_id,
                     destination,
                     prompt,
@@ -3690,6 +3743,7 @@ impl App {
                 );
             }
             AppEvent::GeneratedThreadTitle {
+                backend_id: _,
                 cancellation,
                 thread_id,
                 temporary_thread_id,
@@ -4403,6 +4457,8 @@ impl App {
                 }
             }
             AppEvent::RecapStarted {
+                backend_id: _,
+                origin,
                 thread_id,
                 request_id,
                 trigger,
@@ -4413,6 +4469,7 @@ impl App {
             } => {
                 self.handle_recap_started(
                     app_server,
+                    origin.0,
                     recap::RecapRequest {
                         thread_id,
                         request_id,
@@ -4425,6 +4482,7 @@ impl App {
                 );
             }
             AppEvent::RecapGenerated {
+                backend_id: _,
                 thread_id,
                 request_id,
                 trigger,
@@ -4637,30 +4695,20 @@ impl App {
         mode: ExitMode,
     ) -> AppRunControl {
         self.reconnect.cloud_resume = None;
-        for (request_id, (source, task)) in self.dynamic_tool_tasks.drain() {
-            if ThreadId::from_string(&source)
+        for (_, task) in std::mem::take(&mut self.dynamic_tool_tasks) {
+            if ThreadId::from_string(&task.source)
                 .is_ok_and(|id| self.agents_overview.pending_archives.contains_key(&id))
             {
                 continue;
             }
-            task.abort();
             let response = crate::dynamic_tools::failure_response(
                 "TUI disconnected while handling a dynamic tool call",
             );
-            match serde_json::to_value(response) {
-                Ok(result) => {
-                    if let Err(error) = app_server
-                        .resolve_server_request(request_id.clone(), result)
-                        .await
-                    {
-                        tracing::warn!(?request_id, %error, "failed to cancel dynamic tool call");
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(?request_id, %error, "failed to serialize dynamic tool response")
-                }
-            }
+            self.queue_tool_reply(task, response);
         }
+        let pending = std::mem::take(&mut self.cloud_title_shutdown);
+        let _ = pending.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(/*secs*/ 3), pending.closed()).await;
         match mode {
             ExitMode::ShutdownFirst | ExitMode::ShutdownAfterInterrupt => {
                 // Mark the thread we are explicitly shutting down for exit so

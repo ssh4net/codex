@@ -1,15 +1,13 @@
-use std::borrow::Cow;
+use std::collections::HashMap;
 
-use crate::sqlite::SqliteWriteQueryExt;
-use crate::sqlite::retry_on_busy;
+use crate::telemetry::DbKind;
 use sqlx::AssertSqlSafe;
-use sqlx::Connection;
-use sqlx::Row;
 use sqlx::SqlSafeStr;
+use sqlx::migrate::Migrate;
 use sqlx::migrate::MigrateError;
 use sqlx::migrate::Migration;
 use sqlx::migrate::Migrator;
-use sqlx_sqlite::SqlitePool;
+use sqlx_sqlite::SqliteConnection;
 
 pub(crate) static STATE_MIGRATOR: Migrator = sqlx_macros::migrate!("./migrations");
 pub(crate) static LOGS_MIGRATOR: Migrator = sqlx_macros::migrate!("./logs_migrations");
@@ -25,9 +23,9 @@ pub(crate) static THREAD_HISTORY_MIGRATOR: Migrator =
 /// We intentionally ignore applied migration versions that are newer than the
 /// embedded migration set. Known migration versions are still validated by
 /// checksum, so this only relaxes the "database is ahead of me" case.
-fn runtime_migrator(base: &'static Migrator) -> Migrator {
+fn runtime_migrator(base: &Migrator) -> Migrator {
     Migrator {
-        migrations: Cow::Borrowed(base.migrations.as_ref()),
+        migrations: base.migrations.clone(),
         ignore_missing: true,
         locking: base.locking,
         no_tx: base.no_tx,
@@ -62,203 +60,82 @@ pub(crate) fn runtime_thread_history_migrator() -> Migrator {
     runtime_migrator(&THREAD_HISTORY_MIGRATOR)
 }
 
-pub(crate) async fn repair_legacy_recency_migration_version(
-    pool: &SqlitePool,
+/// Run inside the caller's migration transaction. Only mismatched histories
+/// need a second pass, with checksums selected for this database snapshot.
+pub(crate) async fn run_migrations(
+    conn: &mut SqliteConnection,
     migrator: &Migrator,
-) -> anyhow::Result<()> {
-    let Some(recency_migration) = migrator
-        .migrations
-        .iter()
-        .find(|migration| migration.version == 39)
-    else {
-        return Ok(());
+    kind: DbKind,
+) -> Result<(), MigrateError> {
+    match migrator
+        .run_direct(/*target*/ None, conn, /*skip*/ false)
+        .await
+    {
+        Err(MigrateError::VersionMismatch(_)) => {}
+        result => return result,
+    }
+
+    let mut applied: HashMap<_, _> = conn
+        .list_applied_migrations(&migrator.table_name)
+        .await?
+        .into_iter()
+        .map(|row| (row.version, row.checksum))
+        .collect();
+
+    // Some state databases recorded the recency migration as 38 before it
+    // moved to 39. Keep its original checksum and let SQLx apply the real 38.
+    if matches!(kind, DbKind::State)
+        && !applied.contains_key(&39)
+        && let Some(recency) = migrator.iter().find(|m| m.version == 39)
+        && let Some(checksum) = applied.get(&38)
+        && matches_checksum(recency, checksum)
+    {
+        sqlx::query("UPDATE _sqlx_migrations SET version = 39, description = ? WHERE version = 38")
+            .bind(recency.description.as_ref())
+            .execute(&mut *conn)
+            .await?;
+        applied.insert(39, checksum.clone());
+        applied.remove(&38);
+    }
+
+    let mut compatible = Migrator {
+        ignore_missing: migrator.ignore_missing,
+        ..runtime_migrator(migrator)
     };
-    let migrations_table_exists = sqlx::query_scalar::<_, i64>(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
-    )
-    .fetch_optional(pool)
-    .await?
-    .is_some();
-    if !migrations_table_exists {
-        return Ok(());
+    for migration in compatible.migrations.to_mut() {
+        if let Some(checksum) = applied.remove(&migration.version) {
+            if !matches_checksum(migration, &checksum) {
+                return Err(MigrateError::VersionMismatch(migration.version));
+            }
+            migration.checksum = checksum;
+        }
     }
-
-    let legacy_recency_needs_repair = sqlx::query_scalar::<_, i64>(
-        r#"
-SELECT 1
-FROM _sqlx_migrations
-WHERE version = ?
-  AND checksum = ?
-  AND NOT EXISTS (
-      SELECT 1 FROM _sqlx_migrations WHERE version = ?
-  )
-        "#,
-    )
-    .bind(38_i64)
-    .bind(recency_migration.checksum.as_ref())
-    .bind(recency_migration.version)
-    .fetch_optional(pool)
-    .await?
-    .is_some();
-    if !legacy_recency_needs_repair {
-        return Ok(());
-    }
-
-    sqlx::query(
-        r#"
-UPDATE _sqlx_migrations
-SET version = ?, description = ?
-WHERE version = ?
-  AND checksum = ?
-  AND NOT EXISTS (
-      SELECT 1 FROM _sqlx_migrations WHERE version = ?
-  )
-        "#,
-    )
-    .bind(recency_migration.version)
-    .bind(recency_migration.description.as_ref())
-    .bind(38_i64)
-    .bind(recency_migration.checksum.as_ref())
-    .bind(recency_migration.version)
-    .execute_with_busy_retry(pool)
-    .await?;
-    Ok(())
+    compatible
+        .run_direct(/*target*/ None, conn, /*skip*/ false)
+        .await
 }
 
-pub(crate) async fn run_migrations_with_line_ending_compatibility(
-    pool: &SqlitePool,
-    migrator: &Migrator,
-) -> anyhow::Result<()> {
-    // SQLx's SQLite migration lock is a no-op. Keep version checks and changes
-    // in one transaction and retry from a fresh snapshot when the DB is busy.
-    let migrate = || async {
-        let mut transaction = pool.begin().await?;
-        if let Err(error) = migrator
-            .run_direct(/*target*/ None, &mut *transaction, /*skip*/ false)
-            .await
-        {
-            transaction.rollback().await?;
-            return Err(error.into());
-        }
-        transaction.commit().await.map_err(anyhow::Error::from)
-    };
-    match retry_on_busy(migrate).await {
-        Err(error)
-            if matches!(
-                error.downcast_ref::<MigrateError>(),
-                Some(MigrateError::VersionMismatch(_))
-            ) =>
-        {
-            retry_on_busy(|| repair_line_ending_migration_checksums(pool, migrator)).await?;
-            // Another process may have repaired the checksum while we waited.
-            retry_on_busy(migrate).await
-        }
-        result => result,
-    }
+/// SQLx hashes the raw SQL. Windows and Linux builds have embedded the
+/// same migrations with CRLF and LF respectively.
+fn matches_checksum(migration: &Migration, checksum: &[u8]) -> bool {
+    migration.checksum.as_ref() == checksum
+        || with_opposite_line_endings(migration).checksum.as_ref() == checksum
 }
 
-async fn repair_line_ending_migration_checksums(
-    pool: &SqlitePool,
-    migrator: &Migrator,
-) -> anyhow::Result<usize> {
-    if migrator.table_name.as_ref() != "_sqlx_migrations" {
-        return Ok(0);
-    }
-
-    let mut connection = pool.acquire().await?;
-    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
-    let applied = sqlx::query(
-        "SELECT version, checksum FROM _sqlx_migrations WHERE success = 1 ORDER BY version",
-    )
-    .fetch_all(&mut *transaction)
-    .await?;
-    let mut repairs = Vec::new();
-
-    for row in applied {
-        let version = row.get::<i64, _>("version");
-        let stored_checksum = row.get::<Vec<u8>, _>("checksum");
-        let Some(migration) = migrator
-            .migrations
-            .iter()
-            .find(|migration| migration.version == version)
-        else {
-            continue;
-        };
-        if stored_checksum.as_slice() == migration.checksum.as_ref() {
-            continue;
-        }
-
-        let Some(alternate_checksum) = alternate_line_ending_checksum(migration) else {
-            transaction.rollback().await?;
-            return Ok(0);
-        };
-        if stored_checksum != alternate_checksum {
-            transaction.rollback().await?;
-            return Ok(0);
-        }
-
-        repairs.push((version, stored_checksum, migration.checksum.to_vec()));
-    }
-
-    for (version, old_checksum, current_checksum) in &repairs {
-        let result = sqlx::query(
-            "UPDATE _sqlx_migrations SET checksum = ? WHERE version = ? AND checksum = ? AND success = 1",
-        )
-        .bind(current_checksum)
-        .bind(version)
-        .bind(old_checksum)
-        .execute(&mut *transaction)
-        .await?;
-        if result.rows_affected() != 1 {
-            anyhow::bail!(
-                "migration checksum changed while applying line-ending compatibility repair"
-            );
-        }
-    }
-
-    transaction.commit().await?;
-    Ok(repairs.len())
-}
-
-fn alternate_line_ending_checksum(migration: &Migration) -> Option<Vec<u8>> {
+fn with_opposite_line_endings(migration: &Migration) -> Migration {
     let sql = migration.sql.as_str();
-    let bytes = sql.as_bytes();
-    let mut has_crlf = false;
-    let mut has_lf = false;
-    let mut index = 0;
-
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\r' if bytes.get(index + 1) == Some(&b'\n') => {
-                has_crlf = true;
-                index += 2;
-            }
-            b'\r' => return None,
-            b'\n' => {
-                has_lf = true;
-                index += 1;
-            }
-            _ => index += 1,
-        }
-    }
-
-    if has_crlf == has_lf {
-        return None;
-    }
-
-    let alternate_sql = if has_crlf {
+    let alternate = if sql.contains("\r\n") {
         sql.replace("\r\n", "\n")
     } else {
         sql.replace('\n', "\r\n")
     };
-    let alternate = Migration::new(
+    Migration::new(
         migration.version,
         migration.description.clone(),
         migration.migration_type,
-        AssertSqlSafe(alternate_sql).into_sql_str(),
+        AssertSqlSafe(alternate).into_sql_str(),
         migration.no_tx,
-    );
-    Some(alternate.checksum.into_owned())
+    )
 }
 
 #[cfg(test)]

@@ -80,6 +80,7 @@ pub(crate) enum TrackEventRequest {
     Compaction(Box<CodexCompactionEventRequest>),
     Goal(Box<CodexGoalEventRequest>),
     ThreadHintStatus(Box<crate::thread_hint::ThreadHintStatusEventRequest>),
+    McpRuntimeRefresh(Box<crate::mcp_runtime_refresh::McpRuntimeRefreshEventRequest>),
     TurnEvent(Box<CodexTurnEventRequest>),
     TurnSteer(CodexTurnSteerEventRequest),
     ArtifactOperation(CodexArtifactOperationEventRequest),
@@ -178,6 +179,7 @@ impl TrackEventRequest {
             Self::Compaction(event) => event.event_type,
             Self::Goal(event) => event.event_type,
             Self::ThreadHintStatus(event) => event.event_type,
+            Self::McpRuntimeRefresh(event) => event.event_type,
             Self::TurnEvent(event) => event.event_type,
             Self::TurnSteer(event) => event.event_type,
             Self::ArtifactOperation(event) => event.event_type,
@@ -591,6 +593,8 @@ impl GuardianReviewTrackContext {
 #[derive(Debug)]
 pub struct GuardianReviewAnalyticsResult {
     pub guardian_context_mode: Option<&'static str>,
+    /// Local completion time of the final attempt's accepted assessment, before feedback and cleanup.
+    pub verdict_validated_at: Option<std::time::Instant>,
     pub decision: GuardianReviewDecision,
     pub terminal_status: GuardianReviewTerminalStatus,
     pub failure_reason: Option<GuardianReviewFailureReason>,
@@ -620,6 +624,7 @@ impl GuardianReviewAnalyticsResult {
     pub fn without_session() -> Self {
         Self {
             guardian_context_mode: None,
+            verdict_validated_at: None,
             decision: GuardianReviewDecision::Denied,
             terminal_status: GuardianReviewTerminalStatus::FailedClosed,
             failure_reason: None,

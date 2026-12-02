@@ -6,6 +6,7 @@ use crate::app::owned_transcript::tests::attach_thread;
 use crate::app::test_support::enable_side_retention;
 use crate::app::test_support::side_frame;
 use crate::app::tests::make_test_app_with_channels;
+use crate::clipboard_copy::worker::PasteSource;
 use crate::history_cell::AgentMarkdownCell;
 use crate::keymap::KeymapContext;
 use codex_config::types::KeybindingSpec;
@@ -322,7 +323,6 @@ async fn document_preview_scenario() -> Result<()> {
         Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(copy))).await?,
         AppRunControl::Continue
     ));
-    assert!(tui.clipboard.is_busy());
     let pane = app.sidebar_mut();
     let document = match pane.visible_content().unwrap() {
         sidebar::SidebarContent::Document(id) => id,
@@ -339,16 +339,7 @@ async fn document_preview_scenario() -> Result<()> {
         sidebar::SidebarContent::Document(document),
         sidebar::PaneFocus::Main,
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            if tui.clipboard.poll().is_some() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("active copy completes");
+    tui.clipboard.poll();
     tui.clipboard.advance(tui.frame_requester());
     assert!(tui.clipboard.is_busy(), "visible preview publishes PRIMARY");
     let pane = app.sidebar_mut();
@@ -363,18 +354,12 @@ async fn document_preview_scenario() -> Result<()> {
         sidebar::SidebarContent::Chooser,
         sidebar::PaneFocus::Sidebar,
     );
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while tui.clipboard.is_busy() {
-            tui.clipboard.poll();
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("PRIMARY publication completes");
+    tui.clipboard.poll();
     tui.clipboard.advance(tui.frame_requester());
-    assert!(
-        !tui.clipboard.is_busy(),
-        "hidden preview must not publish PRIMARY"
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "Mi");
+    assert_eq!(
+        tui.clipboard.copied_text(PasteSource::Primary),
+        "visible preview"
     );
     app.sidebar_mut().show(
         sidebar::SidebarContent::Document(document),
@@ -887,6 +872,28 @@ size 123
         }
     }
     assert!(app.sidebar().unwrap().visible_content() == document);
+
+    // Repeat the pointer round trip with the default workspace shortcut.
+    app.local_settings.tui.keymap = Default::default();
+    enable_side_retention(&mut app)?;
+    let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    let toggle = KeyEvent::from(KeyCode::Char('s'));
+    for key in [leader, toggle, leader] {
+        Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
+    }
+    tokio::time::pause();
+    tokio::time::advance(crate::keymap::CHORD_REVEAL_DELAY).await;
+    side_frame(&mut app, &mut tui, Size::new(size.width, /*height*/ 30))?;
+    let hud = tui.shortcut_hud_area.expect("workspace shortcuts");
+    let guide = (hud.y..hud.bottom())
+        .map(|row| visible_sidebar_row(&tui, hud, row))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!("restore_hidden_sidebar_guide", guide);
+    tokio::time::resume();
+    Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(toggle))).await?;
+    assert!(app.sidebar().unwrap().visible_content() == document);
+    assert!(side_frame(&mut app, &mut tui, size)?.contains("Updated ending."));
     server.shutdown().await?;
     Ok(())
 }

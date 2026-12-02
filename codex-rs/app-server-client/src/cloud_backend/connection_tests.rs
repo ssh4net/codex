@@ -16,6 +16,60 @@ use wiremock::matchers::method;
 use wiremock::matchers::path;
 
 #[tokio::test]
+async fn cli_cloud_checks_policy_for_the_workspace_selected_at_connect() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let overrides = codex_config::LoaderOverrides::without_managed_config_for_tests();
+    let mut config = crate::legacy_core::config::ConfigBuilder::default()
+        .codex_home(home.path().to_owned())
+        .fallback_cwd(Some(home.path().to_owned()))
+        .loader_overrides(overrides.clone())
+        .without_project_context()
+        .build()
+        .await?;
+    config.cli_auth_credentials_store_mode = codex_login::AuthCredentialsStoreMode::File;
+    // Select another account after loading the startup configuration.
+    std::fs::write(
+        home.path().join("auth.json"),
+        r#"{
+        "auth_mode": "chatgpt",
+        "tokens": {
+            "id_token": "e30.e30.sig", "access_token": "e30.e30.sig",
+            "refresh_token": "test", "account_id": "new-workspace"
+        },
+        "last_refresh": "2026-01-01T00:00:00Z"
+    }"#,
+    )?;
+    let result = connect_cli(
+        &config,
+        overrides,
+        /*strict_config*/ false,
+        async |_, auth, _| {
+            assert_eq!(auth.get_account_id().as_deref(), Some("new-workspace"));
+            let mut bundle = codex_config::CloudConfigBundle::default();
+            bundle.requirements_toml.enterprise_managed.push(
+                codex_config::CloudRequirementsFragment {
+                    id: "requirements".into(),
+                    name: "New workspace policy".into(),
+                    contents: "allowed_approval_policies = [\"never\"]".into(),
+                },
+            );
+            Ok(codex_config::CloudConfigBundleLoader::new(
+                std::future::ready(Ok(Some(bundle))),
+            ))
+        },
+    )
+    .await;
+    assert_eq!(
+        result
+            .err()
+            .expect("Cloud must reject the new policy")
+            .to_string(),
+        "Cloud cannot enforce managed execution requirements"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_rename_preserves_loaded_cloud_thread_name() -> Result<()> {
     let server = MockServer::start().await;
     let home = tempfile::tempdir()?;
@@ -233,13 +287,7 @@ async fn failed_archive_loaded_list_tracks_attachment_not_cached_metadata() -> R
     let AppServerEvent::ThreadStreamDisconnected(error) = notifications.try_recv()? else {
         panic!("expected the existing stream-loss recovery notification");
     };
-    assert_eq!(
-        *error,
-        cloud_error(
-            "t",
-            "Cloud stream ended. Reopen the conversation to reconnect."
-        )
-    );
+    assert_eq!((error.thread_id.as_str(), error.will_retry), ("t", true));
     assert!(notifications.try_recv().is_err());
     let login = idle::Login {
         storage,
@@ -261,9 +309,11 @@ async fn failed_archive_loaded_list_tracks_attachment_not_cached_metadata() -> R
         Box::pin(async move {
             let idle: &[u8] = b"\x1a\x09\x12\x07\x0a\x02\x12\x00\x12\x01t";
             Some(idle::Opened {
-                stream: stream::iter([Ok(cloud::Event::Notification(idle.into()))])
-                    .chain(stream::pending())
-                    .boxed(),
+                stream: stream::iter(
+                    (0..12).map(move |_| Ok(cloud::Event::Notification(idle.into()))),
+                )
+                .chain(stream::pending())
+                .boxed(),
                 first: Some(cloud::Event::ServerRequest(Default::default())),
                 ack,
             })
@@ -280,7 +330,18 @@ async fn failed_archive_loaded_list_tracks_attachment_not_cached_metadata() -> R
         *notification,
         protocol::ServerNotification::Warning(_)
     ));
-    replies.next_event(&output).await;
+    while replies.catching_up {
+        replies.next_event(&output).await;
+    }
+    for _ in 0..12 {
+        assert!(matches!(
+            notifications.try_recv()?,
+            AppServerEvent::CloudInventoryChanged(Some(_))
+        ));
+    }
+    assert!(
+        matches!(notifications.try_recv()?,AppServerEvent::ThreadStreamReconnected(id) if id=="t")
+    );
     assert_eq!(replies.thread_status("t"), Some(&cloud::ThreadStatus::Idle));
     // Installation must not erase a warning already emitted by the refreshed history.
     let (commands, receiver) = mpsc::channel(1);
@@ -926,11 +987,8 @@ async fn successful_reopen_supersedes_only_earlier_losses_for_that_thread() -> R
             panic!("expected a thread stream disconnect");
         };
         assert_eq!(
-            *error,
-            cloud_error(
-                expected,
-                "Cloud stream ended. Reopen the conversation to reconnect."
-            )
+            (error.thread_id.as_str(), error.will_retry),
+            (expected, true)
         );
     }
     assert!(client.next_event().await.is_none());
@@ -993,6 +1051,25 @@ async fn accepted_idle_reconnect_reports_changed_login() -> Result<()> {
             "Your cloud sign-in changed or expired. Sign in again to access this conversation."
         )
     );
+
+    Arc::make_mut(&mut replies.idle.as_mut().unwrap().login).mode =
+        codex_protocol::auth::AuthMode::PersonalAccessToken;
+    replies.active = Some(Attachment {
+        thread_id: "t".into(),
+        stream: stream::empty().boxed(),
+    });
+    replies.forward_next(&output).await;
+    let Some(AppServerEvent::ThreadStreamDisconnected(error)) = client.next_event().await else {
+        panic!("expected the PAT stream loss");
+    };
+    assert_eq!(
+        *error,
+        cloud_error(
+            "t",
+            "Cloud stream ended. Reopen the conversation to reconnect."
+        )
+    );
+    assert!(!handle.reconnect_idle_thread("t"));
     Ok(())
 }
 

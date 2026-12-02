@@ -55,6 +55,7 @@ use crate::render::renderable::RenderableItem;
 use crate::terminal_palette::effective_stdout_color_level;
 use crate::terminal_program_status::ProgramStatusKind;
 use crate::tui::FrameRequester;
+pub(crate) const STATUS_VIEW_ID: &str = "status";
 pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
 pub(crate) use bottom_pane_view::ViewPresentation;
@@ -162,16 +163,17 @@ mod file_search_popup;
 mod footer;
 mod list_selection_view;
 mod memories_settings_view;
-mod mention_usage;
-pub(crate) use mention_usage::MentionUsage;
 mod mentions_v2;
 mod picker_presets;
 mod picker_rows;
 mod picker_style;
+mod picker_usage;
 mod shortcut_hud;
 mod shortcut_overlay;
 pub(crate) use picker_style::active_tab_style;
+pub(crate) use picker_style::render_scroll_indicators;
 pub(crate) use picker_style::selection_style;
+pub(crate) use picker_usage::PickerUsage;
 pub(crate) use shortcut_hud::ShortcutHud;
 pub(crate) mod prompt_args;
 mod selection_picker_layout;
@@ -224,7 +226,11 @@ pub(crate) use picker_option::picker_option_list;
 pub(crate) use picker_option::picker_option_row;
 pub(crate) mod popup_consts;
 mod scroll_state;
+pub(crate) use scroll_state::ScrollState;
+pub(crate) use scroll_state::scroll_offset;
+pub(crate) use scroll_state::wheel_rows_in;
 mod selection_popup_common;
+pub(crate) use selection_popup_common::RenderedRows;
 pub(crate) use selection_popup_common::menu_surface_padding_height;
 pub(crate) use selection_popup_common::render_menu_surface;
 mod selection_row_layout;
@@ -247,6 +253,8 @@ pub(crate) use selection_tabs::SelectionTab;
 ///
 /// Keeping a single value ensures Ctrl+C and Ctrl+D behave identically.
 pub(crate) const QUIT_SHORTCUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(crate) const PASTE_REVIEW_HINT: &str = "Paste pending. Review the draft before sending.";
 
 const PROMPT_TYPING_IDLE_DELAY: Duration = Duration::from_secs(1);
 
@@ -367,16 +375,16 @@ pub(crate) struct BottomPaneParams {
 }
 
 impl BottomPane {
-    pub(crate) fn set_mention_usage_home(
+    pub(crate) fn set_picker_usage_home(
         &mut self,
         codex_home: &std::path::Path,
         persistence: codex_config::types::HistoryPersistence,
     ) {
-        self.composer.mention_usage = MentionUsage::load(codex_home, persistence);
+        self.composer.picker_usage = PickerUsage::load(codex_home, persistence);
     }
 
-    pub(crate) fn mention_usage_mut(&mut self) -> &mut MentionUsage {
-        &mut self.composer.mention_usage
+    pub(crate) fn picker_usage_mut(&mut self) -> &mut PickerUsage {
+        &mut self.composer.picker_usage
     }
 
     pub fn new(params: BottomPaneParams) -> Self {
@@ -673,8 +681,12 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    pub fn set_service_tier_commands(&mut self, commands: Vec<ServiceTierCommand>) {
-        self.composer.set_service_tier_commands(commands);
+    pub fn set_service_tier_commands(
+        &mut self,
+        commands: Vec<ServiceTierCommand>,
+        speeds: crate::slash_command_settings::ModelSpeeds,
+    ) {
+        self.composer.set_service_tier_commands(commands, speeds);
         self.request_redraw();
     }
 
@@ -2438,6 +2450,19 @@ impl BottomPane {
         }
     }
 
+    pub(crate) fn reserve_image_paste(&mut self, cancel: tokio_util::sync::CancellationToken) {
+        self.prepare_composer_clipboard_paste();
+        self.composer.reserve_image_paste(cancel);
+    }
+
+    pub(crate) fn image_paste_is_current(&self) -> bool {
+        !self.has_active_view() && self.composer.image_paste_is_current()
+    }
+
+    pub(crate) fn finish_image_paste(&mut self, path: tempfile::TempPath) {
+        self.composer.finish_image_paste(path);
+    }
+
     pub(crate) fn is_in_paste_burst(&self) -> bool {
         self.view_stack
             .last()
@@ -2569,11 +2594,27 @@ impl BottomPane {
             banner.visible.set(false);
         }
         if let Some(view) = views.last() {
-            if view.presentation() == ViewPresentation::Centered {
+            let panel = if view.presentation() == ViewPresentation::Centered {
                 RenderableItem::Owned(Box::new(view_stack::ViewStack(views)))
             } else {
                 RenderableItem::Borrowed(view.as_ref())
+            };
+            if let Some(status) = self.status_widget()
+                && view.view_id() == Some(STATUS_VIEW_ID)
+            {
+                let mut flex = FlexRenderable::new();
+                flex.push(
+                    /*flex*/ 0,
+                    RenderableItem::Owned(Box::new(
+                        status
+                            .with_timer(&self.status_timer)
+                            .without_interrupt_hint(),
+                    )),
+                );
+                flex.push(/*flex*/ 1, panel);
+                return RenderableItem::Owned(Box::new(flex));
             }
+            panel
         } else {
             let mut flex = FlexRenderable::new();
             if let Some(banner) = self

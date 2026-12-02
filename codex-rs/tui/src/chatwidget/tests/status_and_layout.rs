@@ -6,6 +6,7 @@ use crate::chatwidget::rate_limits::NUDGE_MODEL_SLUG;
 use crate::chatwidget::rate_limits::get_limits_duration;
 use crate::chatwidget::realtime::tests::activate_voice_for_thread;
 use codex_app_server_protocol::SpendControlLimitSnapshot;
+use codex_app_server_protocol::SpendControlUnit;
 use codex_app_server_protocol::ThreadUsage;
 use pretty_assertions::assert_eq;
 use ratatui::Terminal;
@@ -440,7 +441,7 @@ async fn context_indicator_shows_used_tokens_when_window_unknown() {
 
 #[tokio::test]
 async fn token_usage_update_uses_runtime_context_window() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
 
     chat.config.model_context_window = Some(1_000_000);
 
@@ -457,21 +458,11 @@ async fn token_usage_update_uses_runtime_context_window() {
     );
     assert_eq!(chat.bottom_pane.context_window_percent(), Some(100));
 
-    chat.add_status_output(
-        /*refreshing_rate_limits*/ false, /*request_id*/ None,
-    );
+    chat.show_status(/*quota_request*/ None);
 
-    let cells = drain_insert_history(&mut rx);
-    let context_line = cells
-        .last()
-        .expect("status output inserted")
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
+    let popup = render_bottom_popup(&chat, /*width*/ 100);
+    let context_line = popup
+        .lines()
         .find(|line| line.contains("Context window"))
         .expect("context window line");
 
@@ -763,14 +754,15 @@ async fn completed_plan_table_tail_skips_provisional_history_insert() {
 async fn configured_pet_load_is_deferred_until_after_construction() {
     let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
     let tx = AppEventSender::new(tx_raw);
-    let (_codex_home, mut cfg) = test_config().await;
-    cfg.tui_pet = Some(crate::pets::DEFAULT_PET_ID.to_string());
+    let (_codex_home, cfg) = test_config().await;
+    let mut local_settings = crate::test_support::client_settings(&cfg);
+    local_settings.tui.pet = Some(crate::pets::DEFAULT_PET_ID.to_string());
     crate::pets::write_test_pack(&cfg.codex_home);
     let resolved_model = get_model_offline_for_tests(cfg.model.as_deref());
     let session_telemetry = test_session_telemetry(&cfg, resolved_model.as_str());
     let init = ChatWidgetInit {
         requires_openai_auth: true,
-        local_settings: crate::local_settings::LocalSettings::from(&cfg),
+        local_settings,
         config: cfg.clone(),
         frame_requester: FrameRequester::test_dummy(),
         app_event_tx: tx,
@@ -1223,6 +1215,7 @@ async fn rolling_rate_limit_snapshot_preserves_prior_individual_limit() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let mut usage_limits = snapshot(/*percent*/ 10.0);
     usage_limits.individual_limit = Some(SpendControlLimitSnapshot {
+        unit: SpendControlUnit::Credit,
         limit: "25000".to_string(),
         used: "8000".to_string(),
         remaining_percent: 68,
@@ -1438,7 +1431,8 @@ async fn custom_provider_warns_from_turn_without_rate_limit_switch_prompt() {
     let notice = chat.usage_notice(/*width*/ 160).unwrap().to_string();
     insta::assert_snapshot!(notice, @"⚠ weekly limit: only 4% left");
 
-    let mut sparse = snapshot(/*percent*/ 10.0);
+    let mut sparse = snapshot(/*percent*/ 40.0);
+    sparse.primary.as_mut().unwrap().window_duration_mins = Some(300);
     sparse.secondary = sparse.primary.take();
     chat.on_rolling_rate_limit_snapshot(sparse);
     assert_eq!(
@@ -1446,9 +1440,23 @@ async fn custom_provider_warns_from_turn_without_rate_limit_switch_prompt() {
         notice
     );
 
+    usage.primary.as_mut().unwrap().window_duration_mins = None;
     usage.primary.as_mut().unwrap().used_percent = 10;
     chat.on_rolling_rate_limit_snapshot(usage);
     assert!(chat.usage_notice(/*width*/ 160).is_none());
+
+    chat.dispatch_command(SlashCommand::Status);
+    let status = render_bottom_popup(&chat, /*width*/ 100);
+    let limits = status
+        .lines()
+        .filter(|line| line.contains("limit:"))
+        .map(|line| line.trim_matches(['│', ' ']))
+        .collect::<Vec<_>>()
+        .join("\n");
+    insta::assert_snapshot!(limits, @r"
+    Weekly limit:        [██████████████████░░] 90% left
+    5h limit:            [████████████░░░░░░░░] 60% left
+    ");
 }
 
 #[tokio::test]
@@ -3101,6 +3109,76 @@ async fn ambient_pet_reduces_stream_width_and_composer_text_width() {
 
     assert!(row_tail_is_blank(&pet_row, /*start_col*/ 69));
     assert!(!row_tail_is_blank(&disabled_row, /*start_col*/ 69));
+}
+
+#[tokio::test]
+#[serial]
+async fn sparkle_redraws_leave_the_sixel_pet_intact() -> std::io::Result<()> {
+    use crate::test_backend::VT100Backend;
+    use std::io::Write;
+
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(Some("gpt-6-astra")).await;
+    chat.set_pet_image_support_for_tests(crate::pets::PetImageSupport::Supported(
+        crate::pets::ImageProtocol::Sixel,
+    ));
+    chat.install_test_ambient_pet_for_tests(/*animations_enabled*/ false);
+    chat.local_settings.tui.animations = true;
+    chat.local_settings.tui.effects.starfield = true;
+    crate::terminal_palette::with_test_default_colors(
+        crate::terminal_probe::DefaultColors {
+            fg: (230, 216, 255),
+            bg: (36, 27, 53),
+        },
+        || {
+            let area = ratatui::layout::Rect::new(0, 0, 80, 7);
+            let mut terminal = crate::custom_terminal::Terminal::with_options(VT100Backend::new(
+                area.width,
+                area.height,
+            ))?;
+            terminal.set_viewport_area(area);
+            terminal.draw(|frame| chat.render(area, frame.buffer_mut()))?;
+            let pet = chat
+                .ambient_pet_draw(area, area.bottom(), /*shortcut_hud_area*/ None)
+                .unwrap()
+                .area();
+            // Like Sixel pixels, these cells are outside the text diff and
+            // disappear if a glyph or an erase-to-end command crosses them.
+            let marker = "#".repeat(usize::from(pet.width));
+            for y in pet.y..pet.bottom() {
+                write!(
+                    terminal.backend_mut(),
+                    "\x1b[{};{}H{marker}",
+                    y + 1,
+                    pet.x + 1
+                )?;
+            }
+            let plain = terminal.backend().to_string();
+            chat.bottom_pane
+                .mark_fresh_task_for_sparkle("gpt-6-astra", &chat.local_settings.tui);
+            terminal.draw(|frame| chat.render(area, frame.buffer_mut()))?;
+            let active = terminal
+                .backend()
+                .vt100()
+                .screen()
+                .rows(0, area.width)
+                .skip(usize::from(pet.y))
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n");
+            chat.bottom_pane.dismiss_composer_sparkle();
+            terminal.draw(|frame| chat.render(area, frame.buffer_mut()))?;
+            assert_eq!(terminal.backend().to_string(), plain);
+            assert_chatwidget_snapshot!("sixel_pet_with_stars", active);
+            chat.disable_ambient_pet_for_session();
+            terminal.draw(|frame| chat.render(area, frame.buffer_mut()))?;
+            let screen = terminal.backend().vt100().screen();
+            assert_eq!(
+                screen.cell(pet.y, pet.x).unwrap().bgcolor(),
+                screen.cell(pet.y, 0).unwrap().bgcolor()
+            );
+            Ok(())
+        },
+    )
 }
 
 fn buffer_row_containing(buffer: &ratatui::buffer::Buffer, text: &str) -> Option<String> {
@@ -4891,6 +4969,7 @@ async fn session_configured_clears_goal_status_footer() {
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
+        confirmed_permissions: None,
         primary_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,

@@ -836,6 +836,7 @@ pub(super) async fn fetch_all_mcp_server_statuses(
             .request_typed(ClientRequest::McpServerStatusList {
                 request_id,
                 params: ListMcpServerStatusParams {
+                    connector_id: None,
                     environment_id: None,
                     cursor: cursor.clone(),
                     limit: Some(100),
@@ -866,6 +867,7 @@ pub(super) async fn fetch_account_rate_limits(
         .request_typed(ClientRequest::GetAccountRateLimits {
             request_id: request_id.clone(),
             params: Some(GetAccountRateLimitsParams {
+                thread_id: None,
                 supports_luna_reserve: true,
                 exclude_reset_credit_details: origin == RateLimitRefreshOrigin::Periodic,
             }),

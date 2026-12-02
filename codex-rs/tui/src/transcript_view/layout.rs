@@ -1,4 +1,4 @@
-//! Width-specific layouts retained only for recently displayed conversation entries.
+//! Width-specific layouts for the visible transcript and nearby history.
 //!
 //! Mutable cells refresh each frame, then share that frame's layout across measurement and paint.
 //! Stable cells also invalidate when animation ticks, syntax themes, or terminal colors change.
@@ -10,7 +10,9 @@ use std::sync::Weak;
 
 use super::*;
 
-const MAX_CACHED_ENTRIES: usize = 64;
+const MIN_ENTRY_LIMIT: usize = 64;
+// Bound the work of the linear lookup even for exceptionally tall viewports.
+const MAX_ENTRY_LIMIT: usize = 512;
 const MAX_CACHED_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The selected activity presentation and any live content that follows it.
@@ -66,7 +68,7 @@ fn cell_content_layout(
     presentation: CellPresentation,
     shortcut: Option<ShortcutHint>,
 ) -> TextLayout {
-    let mut layout = if presentation.disclosure {
+    if presentation.disclosure {
         activity_layout(
             ActivityTranscriptLines {
                 activity: if presentation.expanded {
@@ -90,25 +92,7 @@ fn cell_content_layout(
             mode,
         );
         TextLayout::new(bidi::session_lines(lines, presentation.bidi_layout), width)
-    };
-    if let Some(protocol) = presentation.image_protocol
-        && let Some(path) = cell.image_path()
-    {
-        use crate::transcript_image::PreviewKind;
-        let kind = if cell
-            .as_any()
-            .is::<crate::history_cell::ImageGenerationHistoryCell>()
-        {
-            PreviewKind::Generated
-        } else {
-            PreviewKind::Inspected
-        };
-        layout.image =
-            crate::transcript_image::TranscriptImage::load(path.as_path(), width, protocol, kind)
-                .map(Arc::new);
-        layout.image_left_aligned = kind == PreviewKind::Generated;
     }
-    layout
 }
 
 fn is_rich_user_prompt(cell: &dyn HistoryCell, mode: HistoryRenderMode) -> bool {
@@ -117,7 +101,9 @@ fn is_rich_user_prompt(cell: &dyn HistoryCell, mode: HistoryRenderMode) -> bool 
 
 #[derive(Default)]
 pub(super) struct LayoutCache {
+    pub(super) images: image_requests::TranscriptImages,
     entries: Vec<CachedLayout>,
+    viewport_height: u16,
     document_resize_preview: bool,
     frame: u64,
     render_state: Option<RenderState>,
@@ -196,6 +182,9 @@ impl TranscriptView {
         }
         let key = self.entry_key(cells, index);
         if let Some(layout) = self.search.match_layout(key) {
+            if self.selection.is_none() && layout.tool_image.is_some() && layout.image.is_none() {
+                return self.entry_layout(cells, index, /*full_content*/ true);
+            }
             return Some(layout);
         }
         self.base_layout(cells, index)
@@ -212,6 +201,11 @@ impl TranscriptView {
         if let Some(layout) = self
             .snapshot()
             .and_then(|snapshot| snapshot.pinned.get(&key))
+            // Refresh previews after selection releases the pinned text layout.
+            .filter(|layout| {
+                self.selection.is_some()
+                    || (!layout.has_markdown_images && layout.tool_image.is_none())
+            })
         {
             return Some(Arc::clone(layout));
         }
@@ -332,6 +326,10 @@ impl TranscriptView {
 }
 
 impl LayoutCache {
+    pub(super) fn cell_size(&self) -> Option<(u32, u32)> {
+        self.render_state.as_ref().and_then(|state| state.cell_size)
+    }
+
     pub(super) fn set_document_resize_preview(&mut self, active: bool) {
         if self.document_resize_preview && !active {
             // Markdown tables and other width-dependent content need an exact final layout.
@@ -349,7 +347,9 @@ impl LayoutCache {
         })
     }
 
-    pub(super) fn begin_frame(&mut self) {
+    pub(super) fn begin_frame(&mut self, viewport_height: u16) {
+        self.viewport_height = viewport_height;
+        self.trim_to_viewport();
         self.frame = self.frame.wrapping_add(/*rhs*/ 1);
         let state = RenderState {
             theme: crate::render::highlight::syntax_theme_revision(),
@@ -363,6 +363,9 @@ impl LayoutCache {
             self.entries.clear();
             self.render_state = Some(state);
         }
+        if let Some(source) = self.images.poll() {
+            self.entries.retain(|entry| !entry.source.ptr_eq(&source));
+        }
     }
 
     pub(super) fn get(
@@ -372,6 +375,11 @@ impl LayoutCache {
         presentation: CellPresentation,
         render: impl FnOnce() -> TextLayout,
     ) -> Arc<TextLayout> {
+        // Transcript-only reasoning takes no rows in compact mode. A run of
+        // these entries should not displace layouts for the surrounding text.
+        if !presentation.detailed && crate::thread_transcript::is_hidden_activity_detail(cell) {
+            return Arc::new(TextLayout::new(Vec::new(), width));
+        }
         let source = Arc::downgrade(cell);
         let animation_tick = cell.transcript_animation_tick();
         if let Some(index) = self.entries.iter().position(|entry| {
@@ -395,7 +403,41 @@ impl LayoutCache {
             }
             return layout;
         }
-        let layout = render();
+        let mut layout = render();
+        if !presentation.summarized
+            && let Some(protocol) = presentation.image_protocol
+            && width > 2
+            && (protocol != crate::pets::ImageProtocol::Sixel || self.cell_size().is_some())
+            && let Some(path) = cell.image_path()
+        {
+            use crate::transcript_image::PreviewKind;
+            let kind = if cell
+                .as_any()
+                .is::<crate::history_cell::ImageGenerationHistoryCell>()
+            {
+                PreviewKind::Generated
+            } else {
+                PreviewKind::Inspected
+            };
+            let request = image_requests::Request {
+                reply: source.clone(),
+                path: path.as_path().into(),
+                // Refit the widest useful tool preview across viewport changes.
+                columns: u16::MAX,
+                kind,
+                protocol,
+                cell_size: self.cell_size(),
+            };
+            layout.image = self.images.fitted(&request, width - 2);
+            layout.tool_image = Some(Box::new(request));
+            layout.image_left_aligned = kind == PreviewKind::Generated;
+        }
+        if let Some(protocol) = presentation.image_protocol
+            && cell.as_any().is::<crate::history_cell::AgentMarkdownCell>()
+        {
+            let size = self.cell_size();
+            images::attach(&mut layout, cell, protocol, size, &mut self.images);
+        }
         let layout = if presentation.separated {
             layout.with_leading_separator()
         } else {
@@ -457,10 +499,22 @@ impl LayoutCache {
         self.entries.clear();
     }
 
+    fn trim_to_viewport(&mut self) {
+        // Painting and pagination each visit a screenful. The paging check reads
+        // one entry past its threshold, and painting also checks the latest entry.
+        let limit =
+            (2 * usize::from(self.viewport_height) + 2).clamp(MIN_ENTRY_LIMIT, MAX_ENTRY_LIMIT);
+        if self.entries.len() > limit {
+            self.entries.drain(..self.entries.len() - limit);
+        }
+    }
+
     fn evict(&mut self) {
+        self.trim_to_viewport();
         let retained_bytes = |entry: &CachedLayout| {
             entry.layout.text().len()
                 + entry.layout.mapping_bytes
+                + images::retained_bytes(&entry.layout)
                 + entry
                     .layout
                     .image
@@ -469,9 +523,7 @@ impl LayoutCache {
         };
         let mut bytes = self.entries.iter().map(retained_bytes).sum::<usize>();
         // Retain a single oversized entry rather than repeatedly laying it out while visible.
-        while self.entries.len() > 1
-            && (self.entries.len() > MAX_CACHED_ENTRIES || bytes > MAX_CACHED_LAYOUT_BYTES)
-        {
+        while self.entries.len() > 1 && bytes > MAX_CACHED_LAYOUT_BYTES {
             bytes -= retained_bytes(&self.entries.remove(/*index*/ 0));
         }
     }

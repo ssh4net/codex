@@ -3,6 +3,9 @@
 #[path = "tests/terminal_size_telemetry_tests.rs"]
 mod terminal_size_telemetry_tests;
 
+#[path = "tests/conversation_width_tests.rs"]
+mod conversation_width_tests;
+
 #[path = "tests/copy_mode_tests.rs"]
 mod copy_mode_tests;
 #[path = "tests/mcp_login_tests.rs"]
@@ -139,6 +142,7 @@ use crate::app_event::HistoryBatchEntryResponse;
 use crate::app_server_session::user_message_submission::ActiveTurnSteerRace;
 use crate::app_server_session::user_message_submission::active_turn_not_steerable_turn_error;
 use crate::app_server_session::user_message_submission::active_turn_steer_race;
+use crate::clipboard_copy::worker::PasteSource;
 use crate::test_support::boxed_future;
 use codex_app_server_protocol::ThreadItem;
 
@@ -478,14 +482,18 @@ async fn chat_widget_frame_reuses_active_cell_height_across_frame_passes() {
         }),
     );
     let width = 80;
-    app.with_chat_widget_frame(width, |desired_height, chat_widget| {
-        let area = Rect::new(/*x*/ 0, /*y*/ 0, width, desired_height);
-        let mut buffer = Buffer::empty(area);
+    app.with_chat_widget_frame(
+        width,
+        app.inline_backdrop_width(width),
+        |desired_height, chat_widget| {
+            let area = Rect::new(/*x*/ 0, /*y*/ 0, width, desired_height);
+            let mut buffer = Buffer::empty(area);
 
-        chat_widget.render(area, &mut buffer);
-        assert!(chat_widget.cursor_pos(area).is_some());
-        let _ = chat_widget.cursor_style(area);
-    });
+            chat_widget.render(area, &mut buffer);
+            assert!(chat_widget.cursor_pos(area).is_some());
+            let _ = chat_widget.cursor_style(area);
+        },
+    );
 
     assert_eq!(desired_height_calls.load(Ordering::Relaxed), 1);
 }
@@ -892,7 +900,7 @@ fn set_test_initial_prompt(app: &mut App, initial_prompt: String) {
     let model = get_model_offline_for_tests(config.model.as_deref());
     app.chat_widget = ChatWidget::new_with_app_event(ChatWidgetInit {
         requires_openai_auth: true,
-        local_settings: crate::local_settings::LocalSettings::from(&config),
+        local_settings: app.local_settings.clone(),
         config,
         frame_requester: crate::tui::FrameRequester::test_dummy(),
         app_event_tx: app.app_event_tx.clone(),
@@ -3080,7 +3088,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
             &app.local_settings,
             app.config.clone(),
             child_thread_ids[1],
-            app.resume_model_settings(),
+            app.resume_model_settings(&app.config),
         ))
         .await?;
         assert!(resumed.blocks_direct_input);
@@ -3896,7 +3904,10 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         .unwrap_or_else(|| panic!("expected the archive confirmation in {frame}"));
     insta::assert_snapshot!(prompt, @"This will remove it from Side chats. Archive “New name”?");
     let enter = TuiEvent::Key(KeyCode::Enter.into());
-    boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter)).await?;
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
+    let mut release = KeyEvent::from(KeyCode::Enter);
+    release.kind = KeyEventKind::Release;
+    boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(release))).await?;
     assert_eq!(app.current_displayed_thread_id(), Some(child));
     let rollout = server
         .thread_read(child, /*include_turns*/ false)
@@ -3910,9 +3921,19 @@ async fn reopen_saved_side_chat(during: DuringOpen) -> Result<()> {
         .join(rollout.file_name().unwrap());
     std::fs::create_dir_all(&destination)?;
     for blocked in [true, false] {
-        boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(archive))).await?;
-        side_frame(&mut app, &mut tui, size)?;
-        for key in [KeyCode::Right.into(), KeyCode::Enter.into()] {
+        app.chat_widget.insert_str("/archive");
+        boxed_future!(app.handle_tui_event(&mut tui, &mut server, enter.clone())).await?;
+        drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+        let frame = side_frame(&mut app, &mut tui, size)?;
+        let warning = frame
+            .lines()
+            .find_map(|line| line.split_once("This will ").map(|(_, rest)| rest))
+            .expect("archive warning");
+        let warning = warning.split("  ").next().unwrap().trim();
+        if blocked {
+            insta::assert_snapshot!(warning, @"remove it from Side chats.");
+        }
+        for key in [KeyCode::Down, KeyCode::F(5), KeyCode::Char('g')].map(Into::into) {
             boxed_future!(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key))).await?;
         }
         loop {
@@ -4061,7 +4082,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
     let started = app_server
         .resume_thread(
-            &crate::local_settings::LocalSettings::from(&config),
+            &crate::test_support::client_settings(&config),
             config,
             parent_thread_id,
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -4836,6 +4857,14 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
                     Some(image_path),
                 )));
             app.transcript_view.jump_to_latest();
+            app.app_server_backend_id = Some(app_server.backend_id());
+            app.backend_registry.connect(&app_server);
+            let mut requests = crate::tui::test_support::record_frame_requests(&mut tui);
+            side_frame(&mut app, &mut tui, wide)?;
+            while tui.retained_images.is_empty() {
+                requests.recv().await.unwrap();
+                side_frame(&mut app, &mut tui, wide)?;
+            }
         }
         side_frame(&mut app, &mut tui, wide)?;
         let divider = divider_at(&tui, 0);
@@ -5263,7 +5292,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     }
     assert!(parent.view.has_selection_range());
     keys!(KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL));
-    assert!(tui.clipboard.is_busy());
+    assert_eq!(tui.clipboard.copied_text(PasteSource::Clipboard), "Co");
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
 
     // Open a sibling from the chooser, then revisit each retained conversation.
@@ -5695,119 +5724,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
 
     app_server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn split_status_lines_reflow_across_focus_switches() -> Result<()> {
-    use crate::bottom_pane::StatusLineItem;
-    use ratatui::style::Modifier;
-    use ratatui::text::Line;
-
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let primary = server.start_thread(&app.config).await?;
-    let main = primary.session.thread_id;
-    app.enqueue_primary_thread_session(primary.session, primary.turns)
-        .await?;
-    let side = ThreadId::new();
-    let channel = ThreadEventChannel::new(/*capacity*/ 1);
-    channel.store.lock().await.set_session(
-        test_thread_session(side, app.config.cwd.to_path_buf()),
-        Vec::new(),
-    );
-    app.thread_event_channels.insert(side, channel);
-    app.side_threads.insert(side, SideThreadState::new(main));
-    app.sidebar_mut().show(
-        sidebar::SidebarContent::Chat(side),
-        sidebar::PaneFocus::Main,
-    );
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
-
-    let main_status = "MainStatusSummaryForThePrimaryWorkspaceContext MainStatusDetailsForThePrimaryWorkspaceContext";
-    let side_status = "SideStatusSummaryText SideStatusDetails";
-    let mut frames = Vec::new();
-    for (index, (focused, width, height)) in [
-        (main, 100, 24),
-        (side, 100, 24),
-        (main, 100, 24),
-        (main, 130, 24),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if app.current_displayed_thread_id() != Some(focused) {
-            app.select_agent_thread(&mut tui, &mut server, focused)
-                .await?;
-            drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
-        }
-        assert_eq!(app.current_displayed_thread_id(), Some(focused));
-        enable_side_retention(&mut app)?;
-        app.local_settings.tui.animations = false;
-        let size = Size::new(width, height);
-        // Resize refreshes the active native status, so install the fixture after reflow.
-        side_frame(&mut app, &mut tui, size)?;
-        let (name, draft, status) = if focused == main {
-            ("Main", "main draft", main_status)
-        } else {
-            ("Side", "side draft", side_status)
-        };
-        app.chat_widget.setup_status_line(
-            vec![StatusLineItem::ModelName],
-            /*use_theme_colors*/ false,
-        );
-        app.chat_widget
-            .set_status_line(Some(Line::from(status).into()));
-        app.chat_widget.apply_external_edit(draft.into());
-        if index == 0 {
-            // Seed the main conversation before focusing the side chat.
-            continue;
-        }
-
-        let frame = side_frame(&mut app, &mut tui, size)?;
-        assert!(
-            frame.contains("main draft") && frame.contains("side draft"),
-            "{frame}"
-        );
-        let divider = app.conversation_frame.divider_area().expect("split pane");
-        let buffer = tui.terminal.previous_buffer();
-        let mut rows = vec![format!("{name} focused at {width}x{height}")];
-        for (prefix, start, end) in [
-            ("MainStatus", 0, divider.x),
-            ("SideStatus", divider.right(), width),
-        ] {
-            for y in 0..height {
-                let text: String = (start..end).map(|x| buffer[(x, y)].symbol()).collect();
-                if text.trim_start().starts_with(prefix) {
-                    let muted = buffer[(start + 2, y)].modifier.contains(Modifier::DIM);
-                    let style = if muted { "muted" } else { "normal" };
-                    rows.push(format!("{style} {}", text.trim()));
-                }
-            }
-        }
-        frames.push(rows.join("\n"));
-    }
-    insta::assert_snapshot!(frames.join("\n\n"), @"
-    Side focused at 100x24
-    muted MainStatusSummaryForThePrimaryWorkspaceContext
-    muted MainStatusDetailsForThePrimaryWorkspaceContext
-    normal SideStatusSummaryText
-    normal SideStatusDetails
-
-    Main focused at 100x24
-    normal MainStatusSummaryForThePrimaryWorkspaceContext
-    normal MainStatusDetailsForThePrimaryWorkspaceContext
-    muted SideStatusSummaryText
-    muted SideStatusDetails
-
-    Main focused at 130x24
-    normal MainStatusSummaryForThePrimaryWorkspaceContext
-    normal MainStatusDetailsForThePrimaryWorkspaceContext
-    muted SideStatusSummaryText SideStatusDetails
-    ");
-    server.shutdown().await?;
     Ok(())
 }
 
@@ -8666,7 +8582,7 @@ async fn discard_side_thread_keeps_local_state_when_server_close_fails() -> Resu
 
 #[tokio::test]
 async fn background_side_cleanup_removes_local_state_and_ignores_late_events() -> Result<()> {
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     let parent_thread_id = ThreadId::new();
@@ -8682,21 +8598,39 @@ async fn background_side_cleanup_removes_local_state_and_ignores_late_events() -
         Some("side".to_string()),
         /*is_closed*/ false,
     );
+    app.backend_registry
+        .observe(app_server.backend_id(), side_thread_id);
+    let foreign_id = crate::backend_id::BackendId::new();
+    let request_id = AppServerRequestId::Integer(123);
     app.dynamic_tool_tasks.insert(
-        AppServerRequestId::Integer(123),
-        (
-            side_thread_id.to_string(),
-            tokio::spawn(std::future::pending::<()>()),
-        ),
+        (foreign_id, request_id.clone()),
+        dynamic_tool_tasks::DynamicToolTask {
+            source: side_thread_id.to_string(),
+            generation: uuid::Uuid::new_v4(),
+            reply: app_server
+                .request_handle()
+                .server_request_reply_handle(request_id.clone()),
+            task: None,
+        },
+    );
+    app.dynamic_tool_tasks.insert(
+        (app_server.backend_id(), AppServerRequestId::Integer(123)),
+        dynamic_tool_tasks::DynamicToolTask {
+            source: side_thread_id.to_string(),
+            generation: uuid::Uuid::new_v4(),
+            reply: app_server
+                .request_handle()
+                .server_request_reply_handle(AppServerRequestId::Integer(123)),
+            task: Some(tokio::spawn(std::future::pending::<()>())),
+        },
     );
     app.discard_side_thread_in_background(&mut app_server, side_thread_id)
         .await;
 
-    assert_matches!(
-        events.try_recv(),
-        Ok(AppEvent::DynamicToolCallCompleted { response, .. }) if !response.success
+    assert_eq!(
+        app.dynamic_tool_tasks.keys().cloned().collect::<Vec<_>>(),
+        vec![(foreign_id, request_id)]
     );
-    assert!(app.dynamic_tool_tasks.is_empty());
     assert_eq!(app.active_thread_id, Some(parent_thread_id));
     assert!(!app.side_threads.contains_key(&side_thread_id));
     assert!(!app.thread_event_channels.contains_key(&side_thread_id));
@@ -8888,6 +8822,7 @@ async fn render_clear_ui_header_after_long_transcript_for_snapshot() -> String {
         let session = ThreadSessionState {
             read_only_history: false,
             thread_settings_confirmed: true,
+            confirmed_permissions: None,
             primary_environment_cwd: None,
             daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -9119,6 +9054,7 @@ async fn make_test_app() -> Box<App> {
         model_catalog: chat_widget.model_catalog(),
         session_telemetry,
         terminal_size_tags: Vec::new(),
+        backend_event_generations: HashMap::new(),
         app_event_tx,
         chat_widget,
         workspace_command_runner: None,
@@ -9128,7 +9064,7 @@ async fn make_test_app() -> Box<App> {
         ),
         launch_cwd: config.cwd.to_path_buf(),
         runtime_working_directory_override: None,
-        local_settings: crate::local_settings::LocalSettings::from(&config),
+        local_settings: crate::test_support::client_settings(&config),
         config,
         state_db: None,
         cli_kv_overrides: Vec::new(),
@@ -9144,9 +9080,6 @@ async fn make_test_app() -> Box<App> {
         turn_tips: Default::default(),
         transcript_view: Default::default(),
         conversation_frame: Default::default(),
-        last_rendered_history_tail: None,
-        last_thread_usage_status_cell: None,
-        pending_thread_usage_history_refresh: false,
         overlay: None,
         retained_analytics: None,
         deferred_history_lines: Vec::new(),
@@ -9268,6 +9201,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             model_catalog: chat_widget.model_catalog(),
             session_telemetry,
             terminal_size_tags: Vec::new(),
+            backend_event_generations: HashMap::new(),
             app_event_tx,
             chat_widget,
             workspace_command_runner: None,
@@ -9277,7 +9211,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             ),
             launch_cwd: config.cwd.to_path_buf(),
             runtime_working_directory_override: None,
-            local_settings: crate::local_settings::LocalSettings::from(&config),
+            local_settings: crate::test_support::client_settings(&config),
             config,
             state_db: None,
             cli_kv_overrides: Vec::new(),
@@ -9293,9 +9227,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             turn_tips: Default::default(),
             transcript_view: Default::default(),
             conversation_frame: Default::default(),
-            last_rendered_history_tail: None,
-            last_thread_usage_status_cell: None,
-            pending_thread_usage_history_refresh: false,
             overlay: None,
             retained_analytics: None,
             deferred_history_lines: Vec::new(),
@@ -9636,6 +9567,7 @@ pub(super) fn test_thread_session(thread_id: ThreadId, cwd: PathBuf) -> ThreadSe
     ThreadSessionState {
         read_only_history: false,
         thread_settings_confirmed: true,
+        confirmed_permissions: None,
         primary_environment_cwd: None,
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -9715,8 +9647,9 @@ async fn owned_stream_reflows_at_allocated_width_without_reporting_activity() ->
         };
         app.chat_widget
             .handle_server_notification(delta(table), /*replay_kind*/ None);
-        for width in [80, 44, 80] {
-            let frame = draw(&mut app, width)?;
+        app.local_settings.tui.max_conversation_width = Some(64);
+        for (available, width) in [(80_u16, 64_u16), (44, 44), (70, 64)] {
+            let frame = draw(&mut app, available)?;
             let mut expected = Vec::new();
             let reserved = if kind == "plan" { 4 } else { 2 };
             crate::markdown::append_markdown_agent(
@@ -9947,7 +9880,7 @@ async fn closing_fullscreen_inline_overlay_restores_history_once() -> Result<()>
     let popup_height = screen_size.height - 1;
     tui.draw(popup_height, |_| {})?;
     app.render_chat_widget_frame(&mut tui, screen_size)?;
-    assert!(app.last_rendered_history_tail.is_none());
+    assert!(!app.has_emitted_history_lines);
 
     tui.enter_alt_screen()?;
     tui.draw(screen_size.height, |_| {})?;
@@ -9956,18 +9889,7 @@ async fn closing_fullscreen_inline_overlay_restores_history_once() -> Result<()>
 
     assert!(tui.terminal.viewport_area.height < screen_size.height);
     assert!(tui.terminal.viewport_area.y > 0);
-    let tail = app
-        .last_rendered_history_tail
-        .as_ref()
-        .expect("fullscreen exit rebuilt history");
-    assert_snapshot!(
-        tail.lines
-            .iter()
-            .map(rendered_line_text)
-            .collect::<Vec<_>>()
-            .join("\n"),
-        @"Previous conversation"
-    );
+    assert!(app.has_emitted_history_lines);
 
     let deferred = vec![Line::from("Pending history").into()];
     app.deferred_history_lines = deferred.clone();
@@ -10901,6 +10823,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
         let session = ThreadSessionState {
             read_only_history: false,
             thread_settings_confirmed: true,
+            confirmed_permissions: None,
             primary_environment_cwd: None,
             daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -10977,6 +10900,7 @@ async fn backtrack_selection_preserves_selected_prompt_and_requests_branch() {
         .handle_thread_session(crate::session_state::ThreadSessionState {
             read_only_history: false,
             thread_settings_confirmed: true,
+            confirmed_permissions: None,
             primary_environment_cwd: None,
             daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -11248,7 +11172,7 @@ async fn remote_resume_keeps_server_only_cwd_out_of_local_config() -> Result<()>
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let backend_id = app_server.backend_id();
     Box::pin(app_server.resume_thread(
-        &crate::local_settings::LocalSettings::from(&app.config),
+        &app.local_settings,
         app.config.clone(),
         ThreadId::from_string(&thread_id)?,
         crate::app_server_session::ResumeModelSettings::RestoreFromThread,
@@ -11362,7 +11286,7 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
         ("session", true, true, false, "explicit"),
         ("current", false, false, true, "runtime"),
         ("current", true, false, true, "runtime"),
-        ("session", false, false, true, "runtime"),
+        ("session", false, false, true, "session"),
         ("session", true, false, true, "runtime"),
     ] {
         std::fs::write(
@@ -11782,7 +11706,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
     // Bound fixture hydration independently from the owned viewport exercised below.
     // Inline hydration's row cap leaves the oldest prompt on an unloaded page.
-    let mut local_settings = crate::local_settings::LocalSettings::from(&config);
+    let mut local_settings = crate::test_support::client_settings(&config);
     local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     local_settings.tui.terminal_resize_reflow_max_rows = Some(3);
@@ -11791,7 +11715,10 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place_scenario
             &local_settings,
             config.clone(),
             source_thread_id,
-            crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+            crate::app_server_session::ResumeModelSettings::Launch {
+                model: None,
+                effort: None,
+            },
         )
         .await?;
     assert!(app_server.has_older_history(source_thread_id));
@@ -12241,7 +12168,7 @@ async fn replace_chat_widget_reseeds_collab_agent_metadata_for_replay() {
 
     let replacement = ChatWidget::new_with_app_event(ChatWidgetInit {
         requires_openai_auth: true,
-        local_settings: crate::local_settings::LocalSettings::from(&app.config),
+        local_settings: app.local_settings.clone(),
         config: app.config.clone(),
         frame_requester: crate::tui::FrameRequester::test_dummy(),
         app_event_tx: app.app_event_tx.clone(),
@@ -12394,6 +12321,7 @@ async fn new_session_requests_shutdown_for_previous_conversation() {
         let event = crate::session_state::ThreadSessionState {
             read_only_history: false,
             thread_settings_confirmed: true,
+            confirmed_permissions: None,
             primary_environment_cwd: None,
             daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -13188,6 +13116,7 @@ async fn clear_only_ui_reset_preserves_chat_session_state() {
         .handle_thread_session(crate::session_state::ThreadSessionState {
             read_only_history: false,
             thread_settings_confirmed: true,
+            confirmed_permissions: None,
             primary_environment_cwd: None,
             daybreak_enabled: false,
             windows_sandbox_host: crate::app::WindowsSandboxHost::Local,

@@ -78,10 +78,16 @@ async fn run_lifecycle_modal<T>(
                     .is_some();
                 match event {
                     tui::TuiEvent::Key(key) if dashboard_active => {
+                        let key = app.resolve_key_layout(tui, key);
                         if let Some(key) = app.route_key_chord_event(tui, key) {
                             if dock_owns_input {
                                 if let Some(view) = &mut app.agents_overview.workspace.view {
-                                    view.handle_key_event(key);
+                                    super::conversation_workspace::dispatch_docked_key(
+                                        view,
+                                        &mut app.chat_widget,
+                                        key,
+                                        app.routed_key_activation,
+                                    );
                                 }
                             } else {
                                 app.chat_widget.handle_key_event_with_activation_key(key, app.routed_key_activation);
@@ -191,6 +197,9 @@ impl App {
         self.cancel_agents_overview_refresh(backend_id);
         if backend_id == app_server.backend_id() {
             self.refresh_agents_overview_threads(app_server);
+        } else if let Some(handle) = self.backend_registry.request_handle(backend_id) {
+            self.agents_overview.pin_refresh_requested = true;
+            self.start_agents_overview_refresh_for_backend(backend_id, handle);
         }
 
         self.repaint_agents_overview();

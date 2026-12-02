@@ -74,6 +74,54 @@ pub(super) fn text(buffer: &Buffer) -> String {
 }
 
 #[test]
+fn document_scroll_indicators_use_visible_rows_without_laying_out_the_tail() {
+    let tail_renders = Arc::<AtomicUsize>::default();
+    let cells = vec![
+        cell("first\nsecond\nthird\nfourth\nfifth"),
+        Arc::new(TestCell {
+            text: "last line wraps across several rows".into(),
+            renders: Arc::clone(&tail_renders),
+        }) as Arc<dyn HistoryCell>,
+    ];
+    let mut view = TranscriptView::default();
+    view.jump_to_offset(&cells, /*offset*/ 0);
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 12, /*height*/ 3,
+    );
+    let viewport = Rect { width: 11, ..area };
+    let mut buffer = Buffer::empty(area);
+    for _ in 0..3 {
+        view.render_document(viewport, &mut buffer, &cells, &[], /*target*/ None);
+        view.paint_document_scroll_indicators(area, &mut buffer, &cells);
+        assert_eq!(
+            [buffer[(11, 0)].symbol(), buffer[(11, 2)].symbol()],
+            [" ", "↓"]
+        );
+    }
+    assert_eq!(tail_renders.load(Ordering::Relaxed), 0);
+
+    // The first chunk ends exactly at the viewport edge, but another chunk follows.
+    view.jump_to_offset(&cells, "first\nsecond\n".len());
+    buffer.reset();
+    view.render_document(viewport, &mut buffer, &cells, &[], /*target*/ None);
+    view.paint_document_scroll_indicators(area, &mut buffer, &cells);
+    assert_eq!(
+        [buffer[(11, 0)].symbol(), buffer[(11, 2)].symbol()],
+        ["↑", "↓"]
+    );
+    assert_eq!(tail_renders.load(Ordering::Relaxed), 0);
+
+    view.jump_to_latest();
+    buffer.reset();
+    view.render_document(viewport, &mut buffer, &cells, &[], /*target*/ None);
+    view.paint_document_scroll_indicators(area, &mut buffer, &cells);
+    assert_eq!(
+        [buffer[(11, 0)].symbol(), buffer[(11, 2)].symbol()],
+        ["↑", " "]
+    );
+}
+
+#[test]
 fn consecutive_user_prompts_share_one_background_block() {
     use crate::history_cell::AgentMessageCell;
     use crate::history_cell::new_spoken_user_prompt;
@@ -878,7 +926,7 @@ fn wheel_scrolling_pauses_selection_autoscroll_until_the_next_drag() {
 #[test]
 fn only_visible_history_is_laid_out_and_repeated_frames_reuse_it() {
     let renders = Arc::new(AtomicUsize::new(/*v*/ 0));
-    let cells = (0..10_000)
+    let mut cells = (0..10_000)
         .map(|index| {
             Arc::new(TestCell {
                 text: format!("message {index}"),
@@ -900,6 +948,23 @@ fn only_visible_history_is_laid_out_and_repeated_frames_reuse_it() {
         render(&mut view, &cells, /*width*/ 40, /*height*/ 20);
         assert_eq!(renders.load(Ordering::Relaxed), initial);
     }
+
+    // With older pages available, the app measures the preceding screenful after painting.
+    view.history = TranscriptHistoryState::Partial;
+    cells.extend((0..100).map(|_| {
+        Arc::new(crate::history_cell::ReasoningSummaryCell::new(
+            String::new(),
+            "hidden detail".into(),
+            std::path::Path::new("."),
+            /*transcript_only*/ true,
+        )) as Arc<dyn HistoryCell>
+    }));
+    render(&mut view, &cells, /*width*/ 40, /*height*/ 88);
+    assert!(!view.needs_history(&cells));
+    let warmed = renders.load(Ordering::Relaxed);
+    render(&mut view, &cells, /*width*/ 40, /*height*/ 88);
+    assert!(!view.needs_history(&cells));
+    assert_eq!(renders.load(Ordering::Relaxed), warmed);
 }
 
 #[test]

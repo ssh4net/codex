@@ -87,7 +87,7 @@ impl Session {
         turn_context: &TurnContext,
     ) -> Option<&Arc<dyn AgentSessionReader>> {
         if turn_context.config.include_environment_context
-            && turn_context.multi_agent_version == MultiAgentVersion::V2
+            && turn_context.multi_agent_version.uses_v2_runtime()
             && let AgentRuntimeServices::Host(services) = &self.agent_runtime
         {
             services.session_reader.as_ref()
@@ -193,7 +193,7 @@ impl Session {
             && matches!(self.agent_runtime, AgentRuntimeServices::Controller)
         {
             match turn_context.multi_agent_version {
-                MultiAgentVersion::V2 => format_agent_paths(
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => format_agent_paths(
                     self.services
                         .agent_control
                         .child_agent_paths(self.thread_id)
@@ -211,32 +211,16 @@ impl Session {
             String::new()
         };
         let mut world_state = WorldState::default();
-        if turn_context
-            .config
-            .features
-            .enabled(Feature::CommandSessionsWorldState)
-        {
-            let mut sessions =
-                crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager)
-                    .await;
-            if step_context
-                .tool_router
-                .exposes_tool(&ToolName::plain("write_stdin"))
-            {
-                world_state.add_section(sessions);
-            } else {
-                sessions.polling_unavailable = true;
-                world_state.add_section(crate::context::world_state::DisabledCommandSessionsState(
-                    sessions,
-                ));
-            }
-        } else {
-            world_state
-                .add_section(crate::context::world_state::DisabledCommandSessionsState::default());
-        }
+        let mut sessions =
+            crate::unified_exec::command_sessions_state(&self.services.unified_exec_manager).await;
+        sessions.polling_unavailable = !step_context
+            .tool_router
+            .exposes_tool(&ToolName::plain("write_stdin"));
+        world_state.add_section(sessions);
         let extension_metrics = super::extension_metrics::from_session_telemetry(
             step_context.session_telemetry.clone(),
         );
+        // Prediction forks keep the parent's tool declarations and announce disabled MCP separately.
         let preserve_parent_tool_declarations =
             !new_window && self.preserve_parent_tool_declarations();
         if incremental_tools && !preserve_parent_tool_declarations {
@@ -428,8 +412,9 @@ impl Session {
                     turn_context,
                     &step_context.environments,
                     current_date,
+                    /*mapping*/ None,
                 )
-                .await
+                .await?
                 .with_subagents(environment_subagents),
             );
         }
@@ -481,6 +466,7 @@ impl Session {
             .config
             .features
             .enabled(Feature::DeferredToolWorldState)
+            && !preserve_parent_tool_declarations
         {
             world_state.add_section(ToolsState::new(
                 step_context.tool_router.deferred_tool_namespaces(),
@@ -532,7 +518,7 @@ impl Session {
                 Some(MULTI_AGENT_V1_NAMESPACE.to_string()),
                 "spawn_agent",
             )),
-            MultiAgentVersion::V2 => turn_context
+            MultiAgentVersion::V2 | MultiAgentVersion::V3 => turn_context
                 .config
                 .multi_agent_v2
                 .expose_spawn_agent_model_overrides
@@ -562,7 +548,7 @@ impl Session {
             .with_namespace(match turn_context.multi_agent_version {
                 MultiAgentVersion::Disabled => None,
                 MultiAgentVersion::V1 => Some(ContentItemNamespace::MultiAgentV1),
-                MultiAgentVersion::V2 => Some(v2_namespace),
+                MultiAgentVersion::V2 | MultiAgentVersion::V3 => Some(v2_namespace),
             }),
         );
         if !crate::guardian::is_basic_session_source(&turn_context.session_source) {

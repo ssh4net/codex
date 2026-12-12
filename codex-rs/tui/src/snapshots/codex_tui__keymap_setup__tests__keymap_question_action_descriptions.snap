@@ -21,4 +21,4 @@ expression: descriptions
   Skip Question · Chat
   Current ctrl-] · Default keymap
   Config `tui.keymap.chat.skip_question`
-  Discard the focused question, or all collapsed questions.
+  Skip the focused question.

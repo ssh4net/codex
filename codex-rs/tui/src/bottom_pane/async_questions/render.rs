@@ -145,10 +145,7 @@ impl AsyncQuestions {
             tips.push(crate::footer_hint::shortcut(&key.display_label(), "submit"));
         }
         if let Some(key) = chat_hint("skip_question") {
-            tips.push(crate::footer_hint::shortcut(
-                &key.display_label(),
-                "discard",
-            ));
+            tips.push(crate::footer_hint::shortcut(&key.display_label(), "skip"));
         }
         tips.extend(option_tip.map(Line::from));
         if let Some(key) = chat_hint("prompt_stack_back") {

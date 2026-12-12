@@ -88,17 +88,6 @@ impl BottomPane {
             hint.spans.push(" to answer".dim());
             lines.push(hint);
         }
-        if let Some(binding) = self
-            .keymap
-            .primary_hint(crate::keymap::KeymapContext::Chat, "skip_question")
-        {
-            let label = if count == 1 {
-                " to discard"
-            } else {
-                " to discard all"
-            };
-            lines.push(Line::from(vec!["    ".into(), binding.into(), label.into()]).dim());
-        }
         Some(lines)
     }
 }

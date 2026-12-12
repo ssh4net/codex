@@ -44,6 +44,7 @@ use codex_utils_path_uri::PathUri;
 use codex_utils_string::truncate_middle_chars;
 use serde_json::Value;
 
+use super::super::shell_spec::ShellToolContext;
 use super::super::shell_spec::create_exec_command_tool;
 use super::ExecCommandArgs;
 use super::ExecCommandWorkdirArgs;
@@ -58,7 +59,7 @@ const EXEC_COMMAND_REJECTION_MAX_BYTES: usize = 900;
 pub(crate) struct ExecCommandHandlerOptions {
     pub(crate) allow_tty: bool,
     pub(crate) exec_permission_approvals_enabled: bool,
-    pub(crate) include_environment_id: bool,
+    pub(crate) environment_id_description: Option<&'static str>,
     pub(crate) include_windows_shell_guidance: bool,
     pub(crate) has_powershell: bool,
 }
@@ -140,15 +141,9 @@ impl ExecCommandHandler {
             lifetime: ExecCommandLifetime::OneShot,
         }
     }
-}
 
-impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
-    fn tool_name(&self) -> ToolName {
-        ToolName::plain("exec_command")
-    }
-
-    fn spec(&self) -> ToolSpec {
-        let spec = create_exec_command_tool(self.options);
+    fn spec_for(&self, context: ShellToolContext) -> ToolSpec {
+        let spec = create_exec_command_tool(self.options, context);
         let mut spec = match self.lifetime {
             ExecCommandLifetime::Interactive => spec,
             ExecCommandLifetime::OneShot => one_shot_exec_command_spec(spec),
@@ -162,6 +157,16 @@ impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
                 .remove("tty");
         }
         spec
+    }
+}
+
+impl ToolExecutor<ToolInvocation> for ExecCommandHandler {
+    fn tool_name(&self) -> ToolName {
+        ToolName::plain("exec_command")
+    }
+
+    fn spec(&self) -> ToolSpec {
+        self.spec_for(ShellToolContext::Direct)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -285,9 +290,13 @@ impl ExecCommandHandler {
         let tool_cwd =
             (!prepared.turn_environment.environment().is_remote()).then(|| prepared.cwd.clone());
         let request = ExecCommandRequest {
+            network: context
+                .step_context
+                .turn
+                .network_for(prepared.turn_environment.permission_profile())
+                .cloned(),
             prepared,
             process_id,
-            network: context.step_context.turn.network.clone(),
         };
         let result = match request.prepared.completion_timeout {
             Some(timeout) => {
@@ -383,6 +392,10 @@ fn one_shot_exec_command_spec(spec: ToolSpec) -> ToolSpec {
 }
 
 impl CoreToolRuntime for ExecCommandHandler {
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        Some(self.spec_for(ShellToolContext::CodeMode))
+    }
+
     fn telemetry_tags(&self, invocation: &ToolInvocation) -> ToolTelemetryTags {
         let (key, mode) = shell_snapshot_mode_tag(&invocation.session);
         vec![(key, mode.to_string())]

@@ -70,6 +70,7 @@ use crate::event_mapping::user_input_parts;
 use crate::guardian::GuardianReviewContext;
 use crate::hook_environment_executor::with_environment_hooks;
 use crate::hook_environment_executor::with_tool_environment_hooks;
+use crate::session::InputOrigin;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -292,12 +293,8 @@ pub(crate) async fn run_pre_tool_use_hooks(
 
     let reason = reason.trim_end_matches('.');
 
-    if (tool_name.name() == "Bash" || tool_name.name() == "apply_patch")
-        && let Some(command) = tool_input.get("command").and_then(Value::as_str)
-    {
-        PreToolUseHookResult::Blocked(format!(
-            "Command blocked by PreToolUse hook: {reason}. Command: {command}"
-        ))
+    if matches!(tool_name.name(), "Bash" | "apply_patch") {
+        PreToolUseHookResult::Blocked(format!("Command blocked by PreToolUse hook: {reason}"))
     } else {
         PreToolUseHookResult::Blocked(format!(
             "Tool call blocked by PreToolUse hook: {reason}. Tool: {}",
@@ -850,13 +847,14 @@ pub(crate) async fn record_pending_input(
             )
             .await?;
         }
+        // Raw steers can imitate any context wrapper and have no verified source.
         TurnInput::ResponseItem(item) => {
-            sess.record_annotated_conversation_items(turn_context, model_info, vec![item])
-                .await;
+            sess.record_input_item(turn_context, model_info, item, InputOrigin::UNKNOWN)
+                .await?;
         }
         TurnInput::FunctionCallOutput(item) => {
-            sess.record_annotated_conversation_items(turn_context, model_info, vec![item.clone()])
-                .await;
+            sess.record_input_item(turn_context, model_info, item.clone(), InputOrigin::UNKNOWN)
+                .await?;
             if let ResponseItem::FunctionCallOutput {
                 id: Some(id),
                 name: Some(name),

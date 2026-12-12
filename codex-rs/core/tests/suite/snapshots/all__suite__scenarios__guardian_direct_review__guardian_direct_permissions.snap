@@ -12,7 +12,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - permissions: Request additional filesystem or network permissions.
         </tools>
 02:message/user:
     <ENVIRONMENT_CONTEXT>
@@ -21,8 +23,8 @@ Scenario: Live and direct Guardian review receive the same permission request.
 
 ## Window 2 (after request 1: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 2 (turn) --
-00:additional_tools/developer (1; hash=69135fbcd10535a0):
-        - namespace/functions; hash=d0c71d43c42e4868
+00:additional_tools/developer (1; hash=8406b19ec9608296):
+        - namespace/functions; hash=dbb4ea4053a184c2
           - custom/exec
           - function/wait
 01:message/developer:
@@ -95,7 +97,9 @@ Scenario: Live and direct Guardian review receive the same permission request.
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
+        - permissions: Request additional filesystem or network permissions.
         </tools>
 02:message/user:
     <ENVIRONMENT_CONTEXT>
@@ -106,8 +110,8 @@ Scenario: Live and direct Guardian review receive the same permission request.
 
 ## Window 4 (after request 3: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 4 (turn) --
-00:additional_tools/developer (1; hash=69135fbcd10535a0):
-        - namespace/functions; hash=d0c71d43c42e4868
+00:additional_tools/developer (1; hash=8406b19ec9608296):
+        - namespace/functions; hash=dbb4ea4053a184c2
           - custom/exec
           - function/wait
 01:message/developer:

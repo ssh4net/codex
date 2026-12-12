@@ -65,6 +65,23 @@ impl SessionModelIdMapping {
         let alias = store.get_or_assign(self.session_id, stored_key).await?;
         Ok(I::from_parts(key, alias.into()))
     }
+
+    /// Copy all namespaces so inherited references keep their names as the sessions diverge.
+    pub async fn fork(
+        &self,
+        session_id: SessionId,
+        store: Arc<dyn SessionModelIdStore>,
+    ) -> Result<Self> {
+        let source = self
+            .store
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        let maps = source.snapshot(self.session_id).await?;
+        if !maps.is_empty() {
+            store.initialize(session_id, maps).await?;
+        }
+        Ok(Self::new(session_id, Ok(store)))
+    }
 }
 
 impl SessionModelIdStore for StateRuntime {
@@ -219,13 +236,11 @@ impl SessionModelIdStore for MemoryModelIdStore {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(map) = sessions
+            let maps = sessions
                 .get(&session)
-                .and_then(|maps| maps.iter().find(|map| map.initial.salt() == key.kind))
-            else {
-                return Ok(None);
-            };
-            Ok(map.lookup(&key.key)?)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            Ok(key.lookup(maps)?)
         })
     }
 
@@ -240,16 +255,7 @@ impl SessionModelIdStore for MemoryModelIdStore {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let maps = sessions.entry(session).or_default();
-            let map = match maps.iter().position(|map| map.initial.salt() == key.kind) {
-                Some(index) => &mut maps[index],
-                None => maps.push_mut(ModelIdMap::new(rand::random(), key.kind)),
-            };
-            if let Some(id) = map.lookup(&key.key)? {
-                return Ok(id);
-            }
-            let id = map.initial.id_at(map.keys.len() as u64)?;
-            map.keys.push(key.key);
-            Ok(id)
+            Ok(key.get_or_assign(maps, rand::random)?)
         })
     }
 

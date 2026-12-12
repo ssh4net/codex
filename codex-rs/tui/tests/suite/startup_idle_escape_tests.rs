@@ -4,7 +4,7 @@
 use super::PtyCodex;
 use super::STARTUP_TIMEOUT;
 use super::contains_bytes;
-use super::write_test_config_with_bundled_models;
+use super::prepare_timed_startup;
 use anyhow::Result;
 use anyhow::ensure;
 use std::os::fd::AsRawFd;
@@ -12,22 +12,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-#[test]
-fn startup_color_reply_idle_escape_preserves_open_typing() -> Result<()> {
-    check_idle_escape_typing("Open")
+#[tokio::test]
+async fn startup_color_reply_idle_escape_preserves_open_typing() -> Result<()> {
+    check_idle_escape_typing("Open").await
 }
 
-#[test]
-fn startup_color_reply_idle_escape_preserves_x_typing() -> Result<()> {
-    check_idle_escape_typing("x")
+#[tokio::test]
+async fn startup_color_reply_idle_escape_preserves_x_typing() -> Result<()> {
+    check_idle_escape_typing("x").await
 }
 
-fn prepare_idle_escape() -> Result<(PtyCodex, PathBuf, Instant)> {
+async fn prepare_idle_escape() -> Result<(PtyCodex, PathBuf, Instant)> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
         .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
     let home = tempfile::tempdir()?;
-    write_test_config_with_bundled_models(home.path(), &repo_root)?;
+    prepare_timed_startup(home.path(), &repo_root).await?;
     let editor = home.path().join("editor.sh");
     codex_utils_cargo_bin::write_executable(
         &editor,
@@ -48,31 +48,42 @@ fn prepare_idle_escape() -> Result<(PtyCodex, PathBuf, Instant)> {
     }
     let query_observed_at = Instant::now();
     // Complete only OSC 10. The fixture must not automatically answer OSC 11.
-    terminal.write_input(b"\x1b[1;1R\x1b[?1;2c\x1b]10;rgb:ffff/ffff/ffff\x1b\\seed-")?;
+    let mut replies = b"\x1b[1;1R".to_vec();
     for (query, reply) in [
         (b"\x1b[?u".as_slice(), b"\x1b[?7u".as_slice()),
         (b"\x1b[8$p", b"\x1b[8;2$y"),
         (b"\x1b[?1007$p", b"\x1b[?1007;2$y"),
     ] {
         if contains_bytes(&terminal.output, query) {
-            terminal.write_input(reply)?;
+            replies.extend_from_slice(reply);
         }
     }
+    // The DA fallback must follow the keyboard report, as it does in query order.
+    // Otherwise an intervening read can permanently mark enhancement unsupported.
+    replies.extend_from_slice(b"\x1b[?1;2c\x1b]10;rgb:ffff/ffff/ffff\x1b\\seed-");
+    terminal.write_input(&replies)?;
     terminal.palette_answered = true;
     terminal.cursor_answered = true;
     terminal.keyboard_answered = true;
     terminal.wait_for_screen("seed-")?;
     terminal.wait_for_screen("GPT-5.6-Terra")?;
+    // Retire the live mode probe so it cannot mask startup-only reply ownership.
+    while !contains_bytes(&terminal.output, b"\x1b[?2031$p") {
+        terminal.ensure_running()?;
+        ensure!(Instant::now() < deadline, "missing live-palette mode query");
+        terminal.read_output(Duration::from_millis(/*millis*/ 5))?;
+    }
+    terminal.write_input(b"\x1b[?2031;0$y")?;
     terminal.write_input(b"\x12")?;
     terminal.wait_for_screen("reverse-i-search:")?;
     Ok((terminal, editor, query_observed_at))
 }
 
-fn check_idle_escape_typing(text: &str) -> Result<()> {
+async fn check_idle_escape_typing(text: &str) -> Result<()> {
     let mut attempt = 0;
     let (mut terminal, editor, query_observed_at) = loop {
         attempt += 1;
-        let (terminal, editor, query_observed_at) = prepare_idle_escape()?;
+        let (terminal, editor, query_observed_at) = prepare_idle_escape().await?;
         let query_age = query_observed_at.elapsed();
         // Leave the full 250 ms idle-helper allowance inside the 1500 ms guard.
         // A slow startup has not exercised Escape yet; discard that process.
@@ -131,6 +142,7 @@ fn check_idle_escape_typing(text: &str) -> Result<()> {
         !editor.with_extension("sh.invoked").exists(),
         "the color reply's BEL opened the external editor"
     );
+    terminal.answer_handoff_queries = true;
     terminal.write_input(b"\x07")?;
     let editor_deadline = Instant::now() + STARTUP_TIMEOUT;
     while !editor.with_extension("sh.invoked").exists() {
@@ -147,7 +159,7 @@ fn check_idle_escape_typing(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn observe_input_idle(terminal: &mut PtyCodex) -> Result<Duration> {
+pub(super) fn observe_input_idle(terminal: &mut PtyCodex) -> Result<Duration> {
     // Observe that the child consumed Escape, then allow an input-free idle poll.
     // A continuation already queued before that poll is a different case.
     let idle_deadline = Instant::now() + Duration::from_millis(/*millis*/ 250);

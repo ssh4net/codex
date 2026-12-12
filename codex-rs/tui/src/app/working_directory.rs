@@ -38,7 +38,7 @@ impl App {
         app_server: &mut AppServerSession,
         pending: PendingWorkingDirectoryChange,
     ) {
-        if self.primary_thread_id != Some(pending.source_thread_id)
+        if self.root_thread_id() != Some(pending.source_thread_id)
             || self.config.cwd != pending.source_cwd
             || !self
                 .chat_widget
@@ -84,8 +84,8 @@ impl App {
             ));
             return Ok(());
         }
-        if self.primary_thread_id != Some(source_thread_id)
-            || self.config.cwd.as_path() != source_cwd.as_path()
+        if self.root_thread_id() != Some(source_thread_id)
+            || self.chat_widget.config_ref().cwd.as_path() != source_cwd.as_path()
             || !self
                 .chat_widget
                 .can_change_working_directory(source_thread_id)
@@ -159,7 +159,11 @@ impl App {
         let Some(thread_id) = self.chat_widget.thread_id() else {
             return;
         };
-        if self.pending_server_profiles.contains_key(&thread_id) {
+        if self
+            .threads
+            .pending_server_profiles
+            .contains_key(&thread_id)
+        {
             return self.working_directory_error(
                 "Wait for permissions to update before changing directories.",
             );
@@ -178,7 +182,8 @@ impl App {
             );
         }
         let selected_profile = self
-            .agents_overview
+            .threads
+            .overview
             .requested_permission_profiles
             .get(&thread_id)
             .cloned();
@@ -194,19 +199,23 @@ impl App {
         if cells.iter().any(|cell| cell.as_any().is::<LoadingCell>()) {
             return self.working_directory_error("MCP inventory is still loading.");
         }
-        let agents = self.agent_navigation.ordered_threads();
+        let agents = self.agents().ordered_threads();
         let closed_agents: HashSet<_> = agents
             .iter()
             .filter_map(|(id, agent)| agent.is_closed.then_some(*id))
             .collect();
-        let active = self.thread_event_channels.iter().any(|(id, channel)| {
-            *id != thread_id
-                && !closed_agents.contains(id)
-                && !channel
-                    .store
-                    .try_lock()
-                    .is_ok_and(|store| store.active_turn_id().is_none())
-        });
+        let active = self
+            .threads
+            .thread_event_channels
+            .iter()
+            .any(|(id, channel)| {
+                *id != thread_id
+                    && !closed_agents.contains(id)
+                    && !channel
+                        .store
+                        .try_lock()
+                        .is_ok_and(|store| store.active_turn_id().is_none())
+            });
         if active || agents.iter().any(|(t, a)| *t != thread_id && a.is_running) {
             return self.working_directory_error("Cannot change: another agent is running.");
         }
@@ -220,7 +229,7 @@ impl App {
         );
         let rollout = self.chat_widget.rollout_path();
         let mut has_rollout = rollout.as_deref().is_some_and(rollout_path_is_resumable);
-        let channels = &self.thread_event_channels;
+        let channels = &self.threads.thread_event_channels;
         if !has_rollout
             && !is_new_worktree
             && (!self.chat_widget.token_usage().is_zero()
@@ -305,6 +314,7 @@ impl App {
                 checkout.root.display()
             ));
         }
+        let mut destination_defaults = None;
         if !has_rollout
             || is_new_worktree
             || (self.runtime_permission_profile_override.is_none()
@@ -335,6 +345,7 @@ impl App {
                         &self.environment_manager,
                         &defaults,
                     );
+                    destination_defaults = Some(defaults);
                 }
                 Ok(None) => {}
                 Err(error) => {
@@ -431,7 +442,7 @@ impl App {
             return self.working_directory_error("Cannot check agent status.");
         }
         ids.extend(
-            self.agent_navigation
+            self.agents()
                 .ordered_threads()
                 .iter()
                 .filter_map(|(id, agent)| (!agent.is_closed).then_some(*id)),
@@ -478,16 +489,38 @@ impl App {
                 )
                 .await
         } else {
+            let choices = &mut Default::default();
+            let prefs = destination_defaults.as_ref();
+            self.stage_new_model(app_server, &mut config, choices, &local_settings, prefs);
+            let destination_defaults =
+                destination_defaults.map(|d| (d.config.model_provider, d.config.model));
+            // Evaluate the actual destination after applying managed model defaults.
+            let destination_allows_persistent =
+                destination_defaults.is_some_and(|(default_provider, default_model)| {
+                    let provider = app_server.explicit_model_provider(&config);
+                    app_server.persistent_available_for_new_chat(
+                        &config,
+                        provider
+                            .as_deref()
+                            .or(default_provider.as_deref())
+                            .unwrap_or(codex_model_provider_info::OPENAI_PROVIDER_ID),
+                        config.model.as_deref().or(default_model.as_deref()),
+                        Some(&self.model_catalog),
+                    )
+                });
             app_server
                 .start_thread_in_directory(
                     &local_settings,
                     &config,
                     selected_profile.as_ref(),
                     &self.harness_overrides.additional_writable_roots,
+                    destination_allows_persistent
+                        && self.chat_widget.persistent_mode_available()
+                        && !self.chat_widget.waiting_for_luna_reserve(),
                 )
                 .await
         };
-        let mut transitioned = match transitioned {
+        let mut transitioned = match self.accept_primary_session(app_server, transitioned).await {
             Ok(value) => value,
             Err(e) => return self.working_directory_error(format!("Failed to change: {e}")),
         };

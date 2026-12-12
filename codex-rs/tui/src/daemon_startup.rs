@@ -18,7 +18,17 @@ pub(super) const FAILURE_HINT: &str = "To work without the background server, re
 pub(super) const CONFIG_OVERRIDE_EXCLUSION: &str =
     "a command-line configuration override (-c, --enable, or --disable)";
 pub(super) const WSL_DRVFS_EXCLUSION: &str = "a Windows-mounted WSL CODEX_HOME (DrvFS/9p)";
+pub(super) const OSS_ENDPOINT_EXCLUSION: &str = "--oss with CODEX_OSS_BASE_URL or CODEX_OSS_PORT";
+pub(super) const CUSTOM_OSS_PROVIDER_EXCLUSION: &str = "--oss with a custom provider";
 pub(super) const GATEWAY_SIGN_IN_EXCLUSION: &str = "custom provider or gateway sign-in";
+
+pub(super) fn is_builtin_oss_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID
+            | codex_model_provider_info::LMSTUDIO_OSS_PROVIDER_ID
+    )
+}
 
 /// Returns whether `codex_home` is on a Windows-mounted WSL filesystem.
 pub fn uses_wsl_drvfs(codex_home: &std::path::Path) -> bool {
@@ -66,15 +76,15 @@ pub(super) fn exclusion(
     cli_kv_overrides: &[(String, toml::Value)],
     loader_overrides: &LoaderOverrides,
     workload_identity_selected: bool,
-    exec_server_url: Option<&std::ffi::OsStr>,
+    env_set: impl Fn(&str) -> bool,
 ) -> Option<&'static str> {
     if cli.no_daemon {
         Some("--no-daemon")
-    } else if cli.oss {
-        Some("--oss")
+    } else if cli.oss && (env_set("CODEX_OSS_BASE_URL") || env_set("CODEX_OSS_PORT")) {
+        Some(OSS_ENDPOINT_EXCLUSION)
     } else if workload_identity_selected {
         Some("workload identity")
-    } else if exec_server_url.is_some() {
+    } else if env_set(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR) {
         Some("executor selection (CODEX_EXEC_SERVER_URL)")
     } else if cli.config_profile_v2.is_some() {
         Some("--profile")
@@ -148,6 +158,8 @@ pub(super) async fn compatibility_warning(
         .flatten()
         .filter_map(|(name, value)| {
             let name = match codex_features::feature_for_key(name) {
+                // The CLI sends this preference per thread, independently of daemon startup.
+                Some(Feature::PreferSearchMcp) => return None,
                 Some(feature) if feature.stage() == codex_features::Stage::Removed => return None,
                 Some(feature) => feature.key(),
                 None => name,
@@ -176,10 +188,7 @@ pub(super) async fn compatibility_warning(
         .unwrap_or_default();
         for layer in layers.iter().filter(|layer| {
             layer["disabledReason"].is_null()
-                && matches!(
-                    layer["name"]["type"].as_str(),
-                    Some("legacyManagedConfigTomlFromFile" | "legacyManagedConfigTomlFromMdm")
-                )
+                && crate::config_update::is_legacy_managed_layer(layer)
         }) {
             requested.retain(|name, _| layer["config"]["features"].get(name).is_none());
         }

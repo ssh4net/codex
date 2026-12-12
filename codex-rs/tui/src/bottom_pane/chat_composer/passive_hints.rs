@@ -301,6 +301,7 @@ impl ChatComposer {
         if mode == FooterMode::ComposerHasDraft
             && can_type
             && self.is_task_running
+            && !self.persistent_turn
             && let Some(key) = self.footer.queue_key
         {
             hints.add(
@@ -317,7 +318,14 @@ impl ChatComposer {
             } else {
                 SideNav
             };
-            hints.add(kind, [side_conversation_context_line(label)]);
+            let forms = std::iter::once(side_conversation_context_line(label));
+            let forms = forms.chain(
+                label
+                    .split(" · ")
+                    .find(|part| *part == crate::dot::reactions::LATEST_HINT)
+                    .map(side_conversation_context_line),
+            );
+            hints.add(kind, forms);
         }
         if !self.footer.status_line_enabled
             && let Some(agent) = &self.footer.active_agent_label

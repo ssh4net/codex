@@ -6,8 +6,8 @@ Scenario: Guardian follow-up review request layout
 
 ## Window 1
 -- request 1 (request; Initial Guardian Review Request) --
-00:additional_tools/developer (1; hash=69135fbcd10535a0):
-        - namespace/functions; hash=d0c71d43c42e4868
+00:additional_tools/developer (1; hash=8406b19ec9608296):
+        - namespace/functions; hash=dbb4ea4053a184c2
           - custom/exec
           - function/wait
 01:message/developer:

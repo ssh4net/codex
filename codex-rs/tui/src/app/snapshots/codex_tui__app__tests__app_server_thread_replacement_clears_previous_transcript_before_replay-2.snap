@@ -3,7 +3,7 @@ source: tui/src/app/tests.rs
 expression: rendered
 ---
 
-  >_ OpenAI Codex (v0.175.0-alpha.4)
+  >_ OpenAI Codex (v0.179.0-alpha.1)
      <thread cwd>
 
 

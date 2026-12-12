@@ -75,3 +75,56 @@ fn preserves_scoped_overrides_and_forwarded_arguments() {
         ["program", "-c", "payload"],
     );
 }
+
+#[test]
+fn fork_keeps_explicit_overrides_in_a_single_prefix_for_usage_counting() {
+    let mut cli = try_parse_from([
+        "codex",
+        "--disable",
+        "unified_exec",
+        "fork",
+        "--last",
+        "-c",
+        "model=example",
+    ])
+    .expect("parse");
+    cli.interactive.shared.override_usage =
+        codex_utils_cli::OverrideUsage::capture(&cli.config_overrides).expect("capture");
+    super::expand_flags(&mut cli).expect("expand");
+    let Some(Subcommand::Fork(fork)) = cli.subcommand else {
+        panic!("expected fork");
+    };
+    let tui = crate::finalize_fork_interactive(
+        cli.interactive,
+        cli.config_overrides,
+        fork.session_id,
+        fork.last,
+        fork.all,
+        fork.config_overrides.0,
+    );
+    assert_eq!(tui.shared.override_usage.explicit_entries(), 1);
+    assert_eq!(
+        tui.config_overrides.raw_overrides,
+        ["model=example", "features.unified_exec=false"]
+    );
+}
+
+#[test]
+fn legacy_daemon_can_replay_saved_toggles_on_the_control_socket() {
+    for (listen, accepted) in [("unix://", true), ("unix://other.sock", false)] {
+        let args = [
+            "codex",
+            "app-server",
+            "--listen",
+            listen,
+            "-c",
+            "features.retired_toggle=true",
+        ];
+        let cli = try_parse_from(args).unwrap();
+        let Some(Subcommand::AppServer(server)) = cli.subcommand else {
+            panic!("expected app-server");
+        };
+        let result = super::validate_server_overrides(&server, &cli.config_overrides);
+        assert_eq!(result.is_ok(), accepted);
+    }
+}

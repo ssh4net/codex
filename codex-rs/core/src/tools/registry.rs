@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use crate::function_tool::FunctionCallError;
 use crate::function_tool::OrCancelToolExt;
+use crate::hook_environment_executor::with_tool_environment_hooks;
 use crate::hook_runtime::PreToolUseHookResult;
 use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
@@ -24,7 +25,9 @@ use crate::tools::context::ToolPayload;
 use crate::tools::control_tool_analytics::ControlToolCallGuard;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::multi_agents_spec::MULTI_AGENT_V1_NAMESPACE;
+use crate::tools::handlers::request_tool_namespace;
 use crate::tools::hook_names::HookToolName;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::notify_tool_finish;
 use crate::tools::lifecycle::notify_tool_start;
 use crate::tools::router::tool_log_payload;
@@ -65,6 +68,8 @@ pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;
 
+pub(crate) const RESERVED_EXTERNAL_TOOL_NAMES: &[&str] = &["exec_command", "shell_command"];
+
 /// Typed runtime contract for locally executed tools.
 ///
 /// Implementers provide the shared `ToolExecutor` behavior plus optional
@@ -85,12 +90,17 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         None
     }
 
+    /// Return a separate spec only when the JavaScript binding differs from the direct tool.
+    fn code_mode_spec(&self) -> Option<ToolSpec> {
+        None
+    }
+
     /// Returns lazily cached, augmented Code Mode definitions owned by this runtime.
     /// Input and output schemas must be cleared after rendering their declarations.
-    /// Return None when the requested schema budget differs from the cached budget.
+    /// Return None when the requested schema options differ from the cached options.
     fn cached_code_mode_definitions(
         &self,
-        _code_mode_input_schema_max_bytes: Option<usize>,
+        _schema_options: codex_tools::CodeModeSchemaOptions,
         _catalog_format: codex_code_mode::ToolCatalogFormat,
     ) -> Option<&[codex_code_mode::ToolDefinition]> {
         None
@@ -149,7 +159,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         invocation: &ToolInvocation,
         result: &dyn ToolOutput,
     ) -> Option<PostToolUsePayload> {
-        function_post_tool_use_payload(invocation, result, function_hook_tool_name(invocation))
+        function_post_tool_use_payload(invocation, result)
     }
 
     fn pre_tool_use_payload(&self, invocation: &ToolInvocation) -> Option<PreToolUsePayload> {
@@ -203,7 +213,14 @@ pub(super) fn with_updated_function_input(
 
     match &invocation.environments {
         ToolEnvironments::Arguments(environments) => {
+            let original = function_hook_tool_input(arguments);
             for (field, environment) in environments {
+                // An array can select a different computer for each entry. Preserve the
+                // whole field so a hook cannot change which file goes with which computer.
+                if let Some(value @ Value::Array(_)) = original.get(*field) {
+                    preserve_hook_selector(&mut updated_input, field, value.clone())?;
+                    continue;
+                }
                 preserve_hook_selector(
                     &mut updated_input,
                     field,
@@ -428,13 +445,24 @@ pub(crate) struct RegisteredTool {
 }
 
 impl RegisteredTool {
-    /// Direct declarations and Code Mode read this spec; execution uses the runtime.
+    /// Direct declarations and Code Mode without an override use this spec.
     pub(crate) fn spec(&self) -> Arc<ToolSpec> {
         self.model_spec
             .as_ref()
             .or_else(|| self.runtime.immutable_spec())
             .cloned()
             .unwrap_or_else(|| Arc::new(self.runtime.spec()))
+    }
+
+    pub(crate) fn code_mode_spec_override(&self) -> Option<ToolSpec> {
+        let mut spec = self.runtime.code_mode_spec()?;
+        // Keep the same per-step description prefix on both declarations.
+        if let Some(ToolSpec::Function(direct)) = self.model_spec.as_deref()
+            && let ToolSpec::Function(nested) = &mut spec
+        {
+            nested.description.clone_from(&direct.description);
+        }
+        Some(spec)
     }
 
     /// Runtime caches describe the original spec, so cannot serve an overridden one.
@@ -612,7 +640,7 @@ impl ToolRegistry {
             return false;
         }
         if tool_name.is_default_namespace()
-            && matches!(tool_name.name.as_str(), "exec_command" | "shell_command")
+            && RESERVED_EXTERNAL_TOOL_NAMES.contains(&tool_name.name.as_str())
         {
             tracing::warn!(tool_name = %tool_name, "skipping external tool with reserved name");
             if self.tools.contains_key(&tool_name) {
@@ -1043,7 +1071,7 @@ impl ToolRegistry {
                 log_payload.as_ref(),
                 &tool_result_tags,
                 &extra_trace_fields,
-                || handle_any_tool(tool.as_ref(), invocation.clone(), call_state.as_deref()),
+                || handle_any_tool(registered_tool, invocation.clone(), call_state.as_deref()),
                 |result| {
                     (
                         result.result.log_output(),
@@ -1168,7 +1196,7 @@ async fn notify_tool_finish_if_unclaimed(
 }
 
 async fn handle_any_tool(
-    tool: &dyn CoreToolRuntime,
+    registered_tool: &RegisteredTool,
     invocation: ToolInvocation,
     call_state: Option<&ToolCallState>,
 ) -> Result<AnyToolResult, FunctionCallError> {
@@ -1177,6 +1205,7 @@ async fn handle_any_tool(
     if let Some(state) = call_state {
         let _ = state.handler_started_at.set(Instant::now());
     }
+    let tool = registered_tool.runtime.as_ref();
     let output = tool.handle(invocation.clone()).await?;
     let post_tool_use_payload =
         CoreToolRuntime::post_tool_use_payload(tool, &invocation, output.as_ref());
@@ -1186,11 +1215,7 @@ async fn handle_any_tool(
         result: output,
         post_tool_use_payload,
     };
-    super::user_messaging::capture_delivery(
-        &result,
-        call_state,
-        invocation.turn.config.guardian_context_budgeting(),
-    );
+    super::user_messaging::capture_delivery(registered_tool, &invocation, &result, call_state);
     if result.result.contains_external_context()
         && invocation.turn.config.memories.disable_on_external_context
     {
@@ -1283,14 +1308,28 @@ async fn apply_post_tool_use(
     Ok(Some(outcome))
 }
 
-pub(super) fn function_post_tool_use_payload(
+fn function_post_tool_use_payload(
     invocation: &ToolInvocation,
     result: &dyn ToolOutput,
-    tool_name: HookToolName,
 ) -> Option<PostToolUsePayload> {
     let ToolPayload::Function { arguments } = &invocation.payload else {
         return None;
     };
+
+    if !result.success_for_logging() {
+        return None;
+    }
+    let tool_name = function_hook_tool_name(invocation);
+    let hooks = with_tool_environment_hooks(
+        &invocation.session,
+        &invocation.turn,
+        &invocation.step_context.environments,
+        &invocation.environments.hook_ids(),
+        /*tool_cwd*/ None,
+    );
+    if !hooks.has_post_tool_use_match(tool_name.name(), tool_name.matcher_aliases()) {
+        return None;
+    }
 
     Some(PostToolUsePayload {
         tool_cwd: result.post_tool_use_cwd(),
@@ -1319,12 +1358,23 @@ pub(super) fn function_post_tool_use_payload(
     })
 }
 
-pub(super) fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
+fn function_hook_tool_name(invocation: &ToolInvocation) -> HookToolName {
+    // Preserve hook names across request tool namespace moves.
+    if let Some(namespace) = request_tool_namespace(&invocation.tool_name.name)
+        && invocation.tool_name.namespace.as_deref() == Some(namespace)
+    {
+        return HookToolName::new(invocation.tool_name.name.as_str());
+    }
     if invocation.tool_name.name == "spawn_agent"
         && (invocation.tool_name.is_default_namespace()
             || invocation.tool_name.namespace.as_deref() == Some(MULTI_AGENT_V1_NAMESPACE))
     {
         return HookToolName::spawn_agent();
+    }
+
+    // Goal hooks predate the goals namespace. Keep their matchers and payload names stable.
+    if is_goal_tool(&invocation.tool_name) {
+        return HookToolName::new(invocation.tool_name.name.as_str());
     }
 
     HookToolName::new(flat_tool_name(&invocation.tool_name).into_owned())
@@ -1346,4 +1396,4 @@ fn unsupported_tool_call_message(payload: &ToolPayload, tool_name: &ToolName) ->
 }
 #[cfg(test)]
 #[path = "registry_tests.rs"]
-mod tests;
+pub(super) mod tests;

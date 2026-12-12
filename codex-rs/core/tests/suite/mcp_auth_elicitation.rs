@@ -33,6 +33,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
+use core_test_support::AnswerPrompt;
 use core_test_support::PathExt;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::SEARCH_CALENDAR_CREATE_TOOL;
@@ -146,7 +147,7 @@ impl ToolLifecycleContributor for RemoveAuthMetadata {
     }
 }
 
-async fn analytics_client(server: &MockServer) -> AnalyticsEventsClient {
+pub(super) async fn analytics_client(server: &MockServer) -> AnalyticsEventsClient {
     Mock::given(method("POST"))
         .and(path("/codex/analytics-events/events"))
         .respond_with(ResponseTemplate::new(/*status*/ 200))
@@ -162,7 +163,7 @@ async fn analytics_client(server: &MockServer) -> AnalyticsEventsClient {
     )
 }
 
-fn track_thread_start(client: &AnalyticsEventsClient, test: &TestCodex) -> Result<()> {
+pub(super) fn track_thread_start(client: &AnalyticsEventsClient, test: &TestCodex) -> Result<()> {
     let session = &test.session_configured;
     client.track_initialize(
         /*connection_id*/ 1,
@@ -412,12 +413,7 @@ approvals_reviewer = "user"
                             "answers": [answer, format!("user_note: {PRIVATE_SENTINEL}")]
                         }
                     }}))?;
-                    test.codex
-                        .submit(Op::UserInputAnswer {
-                            id: request.turn_id,
-                            response,
-                        })
-                        .await?;
+                    test.codex.answer_question(&request, response).await?;
                 }
                 EventMsg::ElicitationRequest(request) => {
                     assert_eq!(request.server_name, CODEX_APPS_MCP_SERVER_NAME);

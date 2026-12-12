@@ -59,11 +59,12 @@ impl App {
             );
             return Ok(());
         }
-        let Some(attempt) = self.pending_app_server_requests.user_verification.begin(
-            &thread_id.to_string(),
-            &server_name,
-            &request_id,
-        ) else {
+        let Some(attempt) = self
+            .threads
+            .pending_app_server_requests
+            .user_verification
+            .begin(&thread_id.to_string(), &server_name, &request_id)
+        else {
             return Ok(());
         };
         let handle = app_server.request_handle();
@@ -107,8 +108,9 @@ impl App {
         attempt_id: Uuid,
         result: Result<UserVerificationProof, UserVerificationFailure>,
     ) -> color_eyre::Result<()> {
-        if self.abandoned_side_threads.contains(&thread_id)
+        if self.threads.abandoned_side_threads.contains(&thread_id)
             || !self
+                .threads
                 .pending_app_server_requests
                 .user_verification
                 .is_pending(
@@ -138,7 +140,7 @@ impl App {
                 }
             }
         };
-        if self.app_server_backend_id == Some(app_server.backend_id()) {
+        if self.selected_backend_id() == app_server.backend_id() {
             self.chat_widget.dismiss_app_server_request(
                 &ResolvedAppServerRequest::McpElicitation {
                     server_name: server_name.clone(),
@@ -147,7 +149,7 @@ impl App {
             );
         }
         let op = AppCommand::resolve_user_verification(server_name, request_id, response);
-        if self.app_server_backend_id != Some(app_server.backend_id())
+        if self.selected_backend_id() != app_server.backend_id()
             || self.current_displayed_thread_id() != Some(thread_id)
         {
             self.try_resolve_app_server_request(thread_id, &op).await?;

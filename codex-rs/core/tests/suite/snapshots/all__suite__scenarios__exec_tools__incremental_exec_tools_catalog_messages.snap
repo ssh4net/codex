@@ -6,17 +6,17 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 1
 -- request 1 (turn) --
-00:additional_tools/developer (1; hash=a716562e20653ac6):
-        - namespace/functions; hash=7134f14c30cb755c
+00:additional_tools/developer (1; hash=20053056ad96a0d7):
+        - namespace/functions; hash=64cff050ff2ccd3f
           - custom/exec
           - function/wait
-          - function/request_user_input
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -55,17 +55,17 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 2 (after request 4: settings changed (model))
 -- request 5 (turn) --
-00:additional_tools/developer (1; hash=a716562e20653ac6):
-        - namespace/functions; hash=7134f14c30cb755c
+00:additional_tools/developer (1; hash=20053056ad96a0d7):
+        - namespace/functions; hash=64cff050ff2ccd3f
           - custom/exec
           - function/wait
-          - function/request_user_input
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -171,17 +171,17 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 3 (after request 10: settings changed (model))
 -- request 11 (turn) --
-00:additional_tools/developer (1; hash=a716562e20653ac6):
-        - namespace/functions; hash=7134f14c30cb755c
+00:additional_tools/developer (1; hash=20053056ad96a0d7):
+        - namespace/functions; hash=64cff050ff2ccd3f
           - custom/exec
           - function/wait
-          - function/request_user_input
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -281,8 +281,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
     Re-enable echo service entries: echo and cwd.
 25:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-26:additional_tools/developer (1; hash=dfeda0757db82f16):
-        - namespace/functions; hash=62310bdd854be17c
+26:additional_tools/developer (1; hash=c38a6d031464df38):
+        - namespace/functions; hash=0b435bf0f263faae
           - custom/exec
 27:message/developer:
     <model_instructions>
@@ -293,17 +293,17 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 4 (after request 11: settings changed (model))
 -- request 12 (turn) --
-00:additional_tools/developer (1; hash=a716562e20653ac6):
-        - namespace/functions; hash=7134f14c30cb755c
+00:additional_tools/developer (1; hash=20053056ad96a0d7):
+        - namespace/functions; hash=64cff050ff2ccd3f
           - custom/exec
           - function/wait
-          - function/request_user_input
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 03:message/user:
@@ -403,8 +403,8 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
     Re-enable echo service entries: echo and cwd.
 25:message/developer:
     This is an incremental tools update. Previously declared tools remain available for direct calls unless ...here, its latest definition replaces the earlier one. [hash=bceb65fad1afdf9c]
-26:additional_tools/developer (1; hash=dfeda0757db82f16):
-        - namespace/functions; hash=62310bdd854be17c
+26:additional_tools/developer (1; hash=c38a6d031464df38):
+        - namespace/functions; hash=0b435bf0f263faae
           - custom/exec
 27:message/developer:
     <model_instructions>
@@ -423,11 +423,10 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
 
 ## Window 5 (after request 13: input diverged at item 00)
 -- request 14 (turn) --
-00:additional_tools/developer (1; hash=5fe54f8f511cdc45):
-        - namespace/functions; hash=da6d6b121bdaa6f3
+00:additional_tools/developer (1; hash=f07f79404df2afa2):
+        - namespace/functions; hash=17fd910871c7edea
           - custom/exec
           - function/wait
-          - function/request_user_input
 01:message/developer:
     <MODEL_INSTRUCTIONS>
 02:message/user:
@@ -456,6 +455,7 @@ Scenario: Configured exec updates and removals use the catalog wording. Empty ov
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
+        - message_user: Ask the user questions.
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
 14:message/user:

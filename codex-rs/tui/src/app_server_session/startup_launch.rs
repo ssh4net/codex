@@ -1,7 +1,8 @@
-//! First-thread overrides come from invocation inputs and deliberate product choices.
+//! Fresh-thread overrides come from invocation inputs and deliberate product choices.
 //! Explicit profile launches retain their existing resolved-config path until server profile
 //! selection is available for connected launches.
 
+use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigOverrides;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
@@ -19,6 +20,7 @@ pub(crate) struct StartupLaunchChoices {
     pub(crate) effort: Option<serde_json::Value>,
     pub(crate) cloud_environment: Option<codex_app_server_client::EnvironmentSelection>,
     pub(crate) accepted_model_migration: bool,
+    pub(crate) persistent_available: bool,
     pub(super) additional_dirs: Vec<std::path::PathBuf>,
     provider: Option<String>,
     selected_profile: bool,
@@ -61,7 +63,7 @@ impl StartupLaunchChoices {
             .map(|value| serde_json::json!(value));
         let additional_dirs = harness_overrides.additional_writable_roots.clone();
         if loader_overrides.user_config_profile.is_some() {
-            return Self {
+            let mut choices = Self {
                 additional_dirs,
                 service_tier,
                 model,
@@ -70,6 +72,8 @@ impl StartupLaunchChoices {
                 selected_profile: true,
                 ..Self::default()
             };
+            choices.apply_configured_reviewer(layers, harness_overrides.approvals_reviewer);
+            return choices;
         }
         let value = |key| {
             cli_overrides
@@ -117,6 +121,7 @@ impl StartupLaunchChoices {
             model,
             effort,
             accepted_model_migration: false,
+            persistent_available: false,
             provider: harness_overrides.model_provider.clone().or_else(|| {
                 value("model_provider")
                     .and_then(toml::Value::as_str)
@@ -134,6 +139,24 @@ impl StartupLaunchChoices {
                     .map(Into::into),
             ),
         }
+    }
+
+    /// A resolved fallback belongs to the local provider and permissions. Let the
+    /// destination choose its own reviewer unless one was explicitly selected.
+    pub(crate) fn apply_configured_reviewer(
+        &mut self,
+        layers: &codex_config::ConfigLayerStack,
+        reviewer_override: Option<codex_protocol::config_types::ApprovalsReviewer>,
+    ) {
+        self.approvals_reviewer = if reviewer_override.is_some()
+            || layers
+                .layers_high_to_low()
+                .any(|layer| layer.config.get("approvals_reviewer").is_some())
+        {
+            StartupApprovalsReviewer::Config
+        } else {
+            StartupApprovalsReviewer::Invocation(None)
+        };
     }
 
     pub(crate) fn apply_model_defaults(
@@ -167,12 +190,21 @@ impl StartupLaunchChoices {
         }
     }
 
-    pub(crate) fn apply_projectless_approval_policy(
+    pub(crate) fn select_startup_permissions(
         &mut self,
+        preset: Option<&Config>,
         policy: Option<CoreAskForApproval>,
         allowed: Option<&[AskForApproval]>,
     ) {
-        if let StartupApprovalPolicy::Invocation(None) = self.approval_policy
+        if let Some(preset) = preset {
+            self.approval_policy = StartupApprovalPolicy::ResolvedConfig;
+            // The server enforces managed policy, warns on fallback and retains the request
+            // so it can restore the reviewer if that restriction lifts.
+            let requested = preset
+                .requested_approvals_reviewer
+                .unwrap_or(preset.approvals_reviewer);
+            self.approvals_reviewer = StartupApprovalsReviewer::Invocation(Some(requested.into()));
+        } else if let StartupApprovalPolicy::Invocation(None) = self.approval_policy
             && let Some(policy) = policy.map(AskForApproval::from)
             && allowed.is_none_or(|allowed| allowed.contains(&policy))
         {

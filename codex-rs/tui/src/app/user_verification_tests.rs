@@ -91,8 +91,8 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     let (mut app, mut event_rx, _op_rx) = crate::app::tests::make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let foreground_thread_id = ThreadId::new();
-    app.active_thread_id = Some(foreground_thread_id);
-    app.primary_thread_id = Some(foreground_thread_id);
+    app.bind_thread_view(Some(foreground_thread_id));
+    app.bind_task_root(foreground_thread_id);
     let request = verification_request();
     let ServerRequest::McpServerElicitationRequest { request_id, params } = &request else {
         unreachable!()
@@ -228,13 +228,14 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     };
     let mut session = AppServerSession::new(crate::backend_id::BackendId::new(), client, mode);
     if scenario == RpcScenario::Success {
-        app.app_server_backend_id = Some(session.backend_id());
+        app.bind_test_backend(session.backend_id());
     }
     let buffered = crate::app::app_server_requests::BufferedServerRequest::new(
         request.clone(),
         &session.request_handle(),
     );
-    app.pending_app_server_requests
+    app.threads
+        .pending_app_server_requests
         .note_buffered_request(&buffered);
     let approval = if shows_prompt {
         event_rx.recv().await.expect("approval event")
@@ -335,7 +336,7 @@ async fn run_verification_rpc_scenario(scenario: RpcScenario) -> color_eyre::Res
     ) {
         // A failure for the background request must not enter the foreground transcript.
         assert!(event_rx.try_recv().is_err());
-        let snapshot = app.thread_event_channels[&thread_id]
+        let snapshot = app.threads.thread_event_channels[&thread_id]
             .store
             .lock()
             .await

@@ -96,33 +96,20 @@ pub(crate) struct ComposerRenderOptions<'a> {
     /// The workspace paints the open Presets menu over the completed frame.
     pub(crate) floating_shortcuts: bool,
     pub(crate) unfocused: bool,
+    pub(crate) dot_reply_panel: bool,
     pub(crate) command_popup_placement: CommandPopupPlacement,
     pub(crate) footer: Option<&'a TranscriptFooter>,
 }
 
 impl super::ChatComposer {
     pub(super) fn footer_props(&self) -> FooterProps {
-        let mode = self.footer_mode();
-        let is_wsl = {
-            #[cfg(target_os = "linux")]
-            {
-                matches!(mode, FooterMode::ShortcutOverlay(_))
-                    && crate::clipboard_paste::is_probably_wsl()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                false
-            }
-        };
-
         FooterProps {
-            mode,
+            mode: self.footer_mode(),
             esc_backtrack_hint: self.footer.esc_backtrack_hint,
             is_task_running: self.is_task_running,
             queue_submissions: self.queue_submissions,
             quit_shortcut_key: self.footer.quit_shortcut_key,
             collaboration_modes_enabled: self.collaboration_modes_enabled,
-            is_wsl,
             status_line_value: self.footer.status_line_value.clone(),
             status_line_enabled: self.footer.status_line_enabled,
             key_hints: FooterKeyHints {
@@ -131,7 +118,7 @@ impl super::ChatComposer {
                     .then_some(key_hint::plain(KeyCode::Left).into()),
                 toggle_shortcuts: self.footer.toggle_shortcuts_key,
                 shortcut_guide: self.footer.shortcut_guide_keys,
-                queue: self.footer.queue_key,
+                queue: self.footer.queue_key.filter(|_| !self.persistent_turn),
                 insert_newline: self.footer.insert_newline_key,
                 external_editor: self.footer.external_editor_key,
                 edit_previous: Some(key_hint::plain(KeyCode::Esc).into()),
@@ -292,7 +279,7 @@ impl super::ChatComposer {
     }
 
     pub(in crate::bottom_pane) fn handle_shortcut_view_key(&mut self, key: KeyEvent) -> bool {
-        let can_switch = self.is_empty() && !self.toggle_shortcuts_keys.is_pressed(key);
+        let can_switch = self.is_empty() && !self.keymap.composer.toggle_shortcuts.is_pressed(key);
         let props = self.footer_props();
         let FooterMode::ShortcutOverlay(view) = &mut self.footer.mode else {
             return false;

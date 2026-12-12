@@ -807,7 +807,7 @@ mod tests {
 
     fn render_picker(params: SelectionViewParams, width: u16) -> String {
         let view =
-            ListSelectionView::new(params, app_event_sender(), RuntimeKeymap::defaults().list);
+            ListSelectionView::new(params, app_event_sender(), RuntimeKeymap::default_list());
         render_picker_from_view(&view, width)
     }
 
@@ -1160,6 +1160,8 @@ mod tests {
                 ("Toggle Vim Mode", Some("unbound"), false),
                 ("Previous Permission Mode", Some("unbound"), false),
                 ("Next Permission Mode", Some("unbound"), false),
+                ("Scroll Up", Some("unbound"), false),
+                ("Scroll Down", Some("unbound"), false),
                 ("Kill Whole Line", Some("unbound"), false),
             ]
         );
@@ -1334,9 +1336,8 @@ mod tests {
 
     #[test]
     fn picker_custom_render_snapshot() {
-        let keymap =
-            keymap_with_replacement(&TuiKeymap::default(), "composer", "submit", "ctrl-enter")
-                .expect("replace binding");
+        let keymap = keymap_with_replacement(&TuiKeymap::default(), "chat", "scroll_up", "f12")
+            .expect("replace binding");
         let runtime = RuntimeKeymap::from_config(&keymap).expect("runtime keymap");
         let params = build_keymap_picker_params(&runtime, &keymap);
 
@@ -1444,7 +1445,7 @@ mod tests {
         for params in [unbound_params, single_params, multi_params, replace_params] {
             let item_count = params.items.len();
             let mut view =
-                ListSelectionView::new(params, app_event_sender(), RuntimeKeymap::defaults().list);
+                ListSelectionView::new(params, app_event_sender(), RuntimeKeymap::default_list());
             let initial = render_picker_from_view(&view, /*width*/ 160).replace('›', " ");
             for _ in 1..item_count {
                 view.handle_key_event(KeyEvent::from(KeyCode::Down));

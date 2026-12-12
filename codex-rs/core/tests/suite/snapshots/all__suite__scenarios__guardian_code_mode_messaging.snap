@@ -14,6 +14,7 @@ Scenario: A root uses Code Mode to send a confirmation and receives a real user 
     [03] <tools>
         Deferred tool namespaces:
         - mcp__codex_apps__user_message: Tools for working with user_message.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
     <MULTI_AGENT_ROLE>
@@ -46,6 +47,7 @@ Scenario: A root uses Code Mode to send a confirmation and receives a real user 
     [03] <tools>
         Deferred tool namespaces:
         - mcp__codex_apps__user_message: Tools for working with user_message.
+        - message_user: Ask the user questions.
         </tools>
 02:message/developer:
     <MULTI_AGENT_ROLE>
@@ -70,8 +72,8 @@ Scenario: A root uses Code Mode to send a confirmation and receives a real user 
 
 ## Window 3 (after request 6: input diverged at item 00, settings changed (model, parallel_tool_calls, prompt_cache_key, reasoning, text, tools))
 -- request 7 (turn) --
-00:additional_tools/developer (1; hash=69135fbcd10535a0):
-        - namespace/functions; hash=d0c71d43c42e4868
+00:additional_tools/developer (1; hash=8406b19ec9608296):
+        - namespace/functions; hash=dbb4ea4053a184c2
           - custom/exec
           - function/wait
 01:message/developer:
@@ -138,8 +140,8 @@ Scenario: A root uses Code Mode to send a confirmation and receives a real user 
 
 ## Window 4 (after request 7: input diverged at item 03, settings changed (prompt_cache_key))
 -- request 8 (turn) --
-00:additional_tools/developer (1; hash=69135fbcd10535a0):
-        - namespace/functions; hash=d0c71d43c42e4868
+00:additional_tools/developer (1; hash=8406b19ec9608296):
+        - namespace/functions; hash=dbb4ea4053a184c2
           - custom/exec
           - function/wait
 01:message/developer:
